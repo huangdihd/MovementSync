@@ -28,6 +28,10 @@ public final class LocalGotoController implements AutoCloseable {
     private boolean busy;
     private volatile boolean closed;
     private long lastTick = Long.MIN_VALUE;
+    // Source-to-publication ticks of the last completed worker, shared by every controller in
+    // this process. Admission executes from the live body, so a rocket proof starts where the
+    // body will be, not where it was observed.
+    private static volatile int expectedLatencyTicks;
     private PhysicsState lastState;
     private long lastEpoch = Long.MIN_VALUE;
     private long lastGeneration = Long.MIN_VALUE;
@@ -55,11 +59,23 @@ public final class LocalGotoController implements AutoCloseable {
         private final List<ElytraFlightController.Decision> controls;
         private final FireworkSchedule.LifetimeBounds lifetime;
 
+        // Static travel only: a constant powered control proved over admission's window,
+        // replanned under thrust, when no fixed episode suits every lifetime.
+        private final boolean window;
+
         private PreparedLaunch(List<ElytraFlightController.Decision> controls,
                 FireworkSchedule.LifetimeBounds lifetime) {
+            this(controls, lifetime, false);
+        }
+
+        private PreparedLaunch(List<ElytraFlightController.Decision> controls,
+                FireworkSchedule.LifetimeBounds lifetime, boolean window) {
             this.controls = List.copyOf(controls);
             this.lifetime = lifetime;
+            this.window = window;
         }
+
+        public boolean window() { return window; }
 
         public boolean matches(HazardRecovery.Context resources) {
             int[] flights = resources.rocketFlightDurations();
@@ -68,26 +84,88 @@ public final class LocalGotoController implements AutoCloseable {
         }
     }
 
-    /** Follow launch preparation, including fixed lost-target destinations, under its existing entry policy. */
+    /** Launch preparation for follow, fixed lost-target destinations and static travel, under
+     * the existing entry policy. Deployment leaves no time for a mid-air search, and the episode
+     * search is seeded by its first control, so a few climb pitches are tried before jumping. */
     public static PreparedLaunch prepareLaunch(World world, MovementParameters movement,
             PhysicsState initial, WaypointFlightTarget route, Vector3d goal, float yaw, float pitch,
             HazardRecovery.Context resources) {
+        return prepareLaunch(world, movement, initial, route, goal, yaw, pitch, resources, false);
+    }
+
+    public static PreparedLaunch prepareLaunch(World world, MovementParameters movement,
+            PhysicsState initial, WaypointFlightTarget route, Vector3d goal, float yaw, float pitch,
+            HazardRecovery.Context resources, boolean allowWindow) {
         int[] flights = resources.rocketFlightDurations();
         if (resources.attached() || resources.cooldownTicks() > 0 || flights.length == 0) return null;
         var lifetime = FireworkSchedule.lifetimeBounds(flights[0]);
-        var selected = new ElytraFlightController.Decision(yaw, pitch, true,
-                ElytraFlightController.Phase.CRUISE);
-        var episode = prepareRocketEpisode(world, movement, initial, selected, HORIZON,
-                lifetime, goal, route, false);
+        for (float seedPitch : new float[] {pitch, POWERED_CRUISE_RESERVE_PITCH, -55}) {
+            var selected = new ElytraFlightController.Decision(yaw, seedPitch, true,
+                    ElytraFlightController.Phase.CRUISE);
+            var episode = prepareRocketEpisode(world, movement, initial, selected, HORIZON,
+                    lifetime, goal, route, false);
+            var proof = episode.prefix().isEmpty() ? null : rocketTransitionProof(world, movement, initial,
+                    episode.prefix(), episode.reserve(), episode.bridge(), goal, resources, route);
+            boolean entry = proof != null && launchEntryPermitted(world, movement, initial, resources, proof);
+            if (!entry) continue;
+            var controls = new ArrayList<ElytraFlightController.Decision>();
+            episode.prefix().forEach(step -> controls.add(step.control()));
+            episode.reserve().forEach(step -> controls.add(step.control()));
+            episode.bridge().forEach(step -> controls.add(step.control()));
+            return new PreparedLaunch(controls, lifetime);
+        }
+        if (!allowWindow) return null;
+        // A confined climb can make every whole-lifetime episode depend on the exact deployed
+        // body. Static travel instead prepares the P5b window: constant powered controls whose
+        // prefix and powered reserve replay safely; admission re-proves them from the live body.
+        for (float seedPitch : new float[] {pitch, POWERED_CRUISE_RESERVE_PITCH, -55}) {
+            var selected = new ElytraFlightController.Decision(yaw, seedPitch, true,
+                    ElytraFlightController.Phase.CRUISE);
+            var window = windowLaunchEpisode(world, movement, initial, selected, route, goal, resources);
+            if (window == null) continue;
+            return new PreparedLaunch(List.of(selected), lifetime, true);
+        }
+        return null;
+    }
+
+    private static PreparedEpisode windowLaunchEpisode(World world, MovementParameters movement,
+            PhysicsState initial, ElytraFlightController.Decision selected, WaypointFlightTarget route,
+            Vector3d goal, HazardRecovery.Context resources) {
+        var episode = prepareEpisode(world, movement, initial, selected, true, true, HORIZON, goal,
+                false, false, route, false, NO_CANCELLATION);
         if (episode.prefix().isEmpty()) return null;
-        var proof = rocketTransitionProof(world, movement, initial, episode.prefix(), episode.reserve(),
-                episode.bridge(), goal, resources, route);
-        if (proof == null || !launchEntryPermitted(world, movement, initial, resources, proof)) return null;
-        var controls = new ArrayList<ElytraFlightController.Decision>();
-        episode.prefix().forEach(step -> controls.add(step.control()));
-        episode.reserve().forEach(step -> controls.add(step.control()));
-        episode.bridge().forEach(step -> controls.add(step.control()));
-        return new PreparedLaunch(controls, lifetime);
+        return windowEntryPermitted(world, movement, initial, episode.prefix(), episode.reserve(),
+                episode.end(), resources, true, false, true) ? episode : null;
+    }
+
+    /** A window rocket's steps replay thrust, so the unpowered entry replay cannot certify them.
+     * Scan the powered trajectory and the same controls without thrust (a rejected request). */
+    private static boolean windowEntryPermitted(World world, MovementParameters movement,
+            PhysicsState initial, List<FlightControlAdmission.Step> prefix,
+            List<FlightControlAdmission.Step> reserve, PhysicsState end, HazardRecovery.Context resources,
+            boolean allowExposedProgress, boolean knownReturn, boolean firesRocket) {
+        var powered = new ArrayList<PhysicsState>(prefix.size() + reserve.size() + 1);
+        var rejected = new ArrayList<PhysicsState>(prefix.size() + reserve.size() + 1);
+        PhysicsState unpowered = initial;
+        rejected.add(unpowered);
+        for (var step : prefix) powered.add(step.expected());
+        for (var step : reserve) powered.add(step.expected());
+        powered.add(end);
+        for (var step : prefix) {
+            if (unpowered.onGround()) break;
+            unpowered = nextState(world, movement, unpowered, step.control());
+            rejected.add(unpowered);
+        }
+        for (var step : reserve) {
+            if (unpowered.onGround()) break;
+            unpowered = nextState(world, movement, unpowered, step.control());
+            rejected.add(unpowered);
+        }
+        // An attached window spends no new rocket; its boost is already in the resources.
+        return permitsDangerousEntry(world, initial, firstDangerousEntry(world, powered), movement, resources,
+                        allowExposedProgress, knownReturn, firesRocket)
+                && permitsDangerousEntry(world, initial, firstDangerousEntry(world, rejected), movement, resources,
+                        allowExposedProgress, knownReturn, firesRocket);
     }
 
     /** No search at deployment: replay the pre-jump controls and retain the ordinary
@@ -104,10 +182,17 @@ public final class LocalGotoController implements AutoCloseable {
             if (closed || !current(sync, source) || !sync.isGliding() || source.state().onGround()) return false;
             revision = observeRoute(corridor);
         }
-        var episode = rocketEpisode(world, movement, source.state(), launch.controls, launch.lifetime);
-        var proof = rocketTransitionProof(world, movement, source.state(), episode.prefix(), episode.reserve(),
-                episode.bridge(), goal, resources, corridor);
-        if (proof == null || !launchEntryPermitted(world, movement, source.state(), resources, proof)) return false;
+        PreparedEpisode episode;
+        if (launch.window) {
+            episode = windowLaunchEpisode(world, movement, source.state(), launch.controls.get(0), corridor,
+                    goal, resources);
+            if (episode == null) return false;
+        } else {
+            episode = rocketEpisode(world, movement, source.state(), launch.controls, launch.lifetime);
+            var proof = rocketTransitionProof(world, movement, source.state(), episode.prefix(), episode.reserve(),
+                    episode.bridge(), goal, resources, corridor);
+            if (proof == null || !launchEntryPermitted(world, movement, source.state(), resources, proof)) return false;
+        }
         synchronized (sync) {
             if (closed || routeRevision != revision || sync.getWorld() != world || !current(sync, source)
                     || !movement.equals(sync.getMovementParameters()) || !sync.fireworkRequestReady()
@@ -122,7 +207,7 @@ public final class LocalGotoController implements AutoCloseable {
                         sync.setYawToward(first.yaw());
                         sync.pitch.set(first.pitch());
                         accepted.run();
-                    }, true, launch.lifetime);
+                    }, true, launch.window ? null : launch.lifetime);
         }
     }
 
@@ -246,7 +331,12 @@ public final class LocalGotoController implements AutoCloseable {
         }
         var lookahead = workerRoute.lookahead(world, source.state());
         validateRequest.run();
-        WaypointFlightTarget controlCorridor = route.terrainValidated() ? route : null;
+        // Pursuit outside its validated corridor (a held rocket control can carry it out) would
+        // otherwise have every candidate refused by admission's containment replay. Recapture
+        // under the execution-witness standard used for pursuit without a validated route.
+        boolean offRoute = tracking != null && route.terrainValidated()
+                && !route.contains(source.state().position(), source.state().position());
+        WaypointFlightTarget controlCorridor = route.terrainValidated() && !offRoute ? route : null;
         WaypointFlightTarget rocketCorridor = controlCorridor == null && (tracking != null || knownReturn)
                 ? null : route;
         Vector3d forwardPoint = lookahead.isEmpty() ? points.get(points.size() - 1) : lookahead.get(0);
@@ -261,6 +351,11 @@ public final class LocalGotoController implements AutoCloseable {
         PreparedEpisode unpoweredEpisode = null;
         LocalLookaheadSolver.PrefixResult unpowered = null, powered = null;
         boolean rocket = false;
+        PhysicsState rocketOrigin = attached ? source.state() : predictedOrigin(world, movement,
+                source.state(), yaw, pitch, expectedLatencyTicks);
+        // Fixed window proof with replanning under thrust (P5b), not a whole-lifetime episode.
+        boolean windowRocket = false;
+        boolean attachedWindow = false;
         boolean terminalArrival = false;
         boolean arrivalApproach = false;
         boolean strictReturnFallMargin = knownReturn && tracking == null;
@@ -391,9 +486,12 @@ public final class LocalGotoController implements AutoCloseable {
             if (!prefix.isEmpty()) {
                 WaypointFlightTarget episodeCorridor = terminalArrival ? null : controlCorridor;
                 if (rocket) episodeCorridor = rocketCorridor;
+                var requestedControl = prefix.get(0).control();
+                int requestedTicks = prefix.size();
                 // A second rocket search adds worker latency to every strict refusal. Only a
                 // static lava escape, whose unpowered alternative is itself sinking, hands over.
-                var episode = prepareEpisode(world, movement, source.state(), prefix.get(0).control(),
+                var episodeOrigin = rocket ? rocketOrigin : source.state();
+                var episode = prepareEpisode(world, movement, episodeOrigin, prefix.get(0).control(),
                         attached || rocket, rocket, prefix.size(),
                         rocket ? FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]) : null,
                         goal, terminalArrival && !rocket,
@@ -406,6 +504,24 @@ public final class LocalGotoController implements AutoCloseable {
                 episodeEnd = episode.end();
                 rejectionHandOver = episode.rejectionHandOver();
                 if (!prefix.isEmpty()) status = Status.SAFE_PREFIX;
+                // Thrust cannot be cancelled, and confined static routes (a slot under the
+                // nether roof) admit no fixed control that suits every lifetime. Fall back to
+                // the field-proven window: every published tick and its powered reserve are
+                // replayed, rejection is checked over admission's window, and the controller
+                // keeps replanning while attached. Pursuit and lava escape keep strict proofs.
+                if (rocket && prefix.isEmpty() && tracking == null && !lavaMargin) {
+                    var window = prepareEpisode(world, movement, rocketOrigin, requestedControl,
+                            true, true, requestedTicks, goal, false, false, episodeCorridor,
+                            preserveFallMargin, validateRequest);
+                    if (!window.prefix().isEmpty()) {
+                        prefix = window.prefix();
+                        reserve = window.reserve();
+                        bridge = window.bridge();
+                        episodeEnd = window.end();
+                        windowRocket = true;
+                        status = Status.SAFE_PREFIX;
+                    }
+                }
             }
             if (prefix.isEmpty() && rocket && unpoweredEpisode != null) {
                 prefix = unpoweredEpisode.prefix();
@@ -435,12 +551,14 @@ public final class LocalGotoController implements AutoCloseable {
         if (!prefix.isEmpty() && attached) {
             var selected = prefix.get(0).control();
             int maximumPrefixTicks = prefix.size();
+            PreparedEpisode longestReplay = null;
             for (int prefixTicks = maximumPrefixTicks; prefixTicks > 0; prefixTicks--) {
                 var episode = prepareEpisode(world, movement, source.state(), selected,
                         true, false, prefixTicks, goal, false,
                         tracking == null && !arrivalApproach, controlCorridor,
                         strictReturnFallMargin || arrivalApproach, validateRequest);
                 if (episode.prefix().isEmpty()) continue;
+                if (longestReplay == null) longestReplay = episode;
                 var proof = attachmentExpiryProof(world, movement, source.state(), episode.prefix(),
                         episode.reserve(), episode.bridge(), goal,
                         strictReturnFallMargin || arrivalApproach, controlCorridor, validateRequest);
@@ -455,17 +573,28 @@ public final class LocalGotoController implements AutoCloseable {
                 episodeEnd = poweredBranch.get(poweredBranch.size() - 1);
                 break;
             }
-            if (attachmentExpiryProof == null) {
+            // Static travel under thrust through a confined slot: an expiry proof for every
+            // possible tick may not exist, but an uncontrolled body certainly hits the walls.
+            // Publish the powered replay; admission re-checks expiry over its window each tick.
+            if (attachmentExpiryProof == null && longestReplay != null && tracking == null
+                    && !arrivalApproach && !(knownReturn && needsLavaMargin(world, source.state()))) {
+                prefix = longestReplay.prefix();
+                reserve = longestReplay.reserve();
+                bridge = longestReplay.bridge();
+                episodeEnd = longestReplay.end();
+                attachedWindow = true;
+                status = Status.SAFE_PREFIX;
+            } else if (attachmentExpiryProof == null) {
                 prefix = List.of();
                 reserve = List.of();
                 bridge = List.of();
                 status = Status.UNPROVEN;
             }
         }
-        if (!prefix.isEmpty() && rocket) {
+        if (!prefix.isEmpty() && rocket && !windowRocket) {
             // Powered branches remain in planner geometry. A rejected request may instead close
             // on separately proved safe support; admission replays that branch from live state.
-            rocketTransitionProof = rocketTransitionProof(world, movement, source.state(), prefix,
+            rocketTransitionProof = rocketTransitionProof(world, movement, rocketOrigin, prefix,
                     reserve, bridge, goal, resources, rocketCorridor, strictReturnFallMargin, validateRequest,
                     rejectionHandOver);
             if (rocketTransitionProof == null) {
@@ -506,23 +635,28 @@ public final class LocalGotoController implements AutoCloseable {
                 if (prefix.isEmpty()) status = Status.UNPROVEN;
             }
         }
-        if (!prefix.isEmpty() && tracking != null && rocket && rocketTransitionProof != null) {
+        if (!prefix.isEmpty() && rocket && rocketTransitionProof != null) {
             var liveSource = FlightControlAdmission.snapshot(sync);
             if (liveSource.tick() > source.tick()) {
                 // Admission replays every lifetime branch from the live body inside the
                 // published witness. A source-time witness is already behind that body, so
                 // re-prove the same fixed controls from it; no search, and no gate skipped.
+                // A takeoff seconds above support has no ticks to spare for a stale proof.
                 var controls = new ArrayList<ElytraFlightController.Decision>(
                         prefix.size() + reserve.size() + bridge.size());
                 prefix.forEach(step -> controls.add(step.control()));
                 reserve.forEach(step -> controls.add(step.control()));
                 bridge.forEach(step -> controls.add(step.control()));
                 var liveResources = resources.afterTicks((int) (liveSource.tick() - source.tick()), false);
+                // A hand-over is proved from the observed-rejection state, which moves with the body.
+                Float handOverYaw = rejectionHandOver.isEmpty() ? null : rejectionHandOver.get(0).control().yaw();
                 var liveEpisode = rocketEpisode(world, movement, liveSource.state(), controls,
-                        FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]));
+                        FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]),
+                        rocketCorridor, strictReturnFallMargin, validateRequest, handOverYaw);
                 var liveProof = rocketTransitionProof(world, movement, liveSource.state(),
                         liveEpisode.prefix(), liveEpisode.reserve(), liveEpisode.bridge(), goal,
-                        liveResources, rocketCorridor, strictReturnFallMargin, validateRequest, List.of());
+                        liveResources, rocketCorridor, strictReturnFallMargin, validateRequest,
+                        liveEpisode.rejectionHandOver());
                 if (liveProof == null) {
                     prefix = List.of();
                     reserve = List.of();
@@ -535,6 +669,7 @@ public final class LocalGotoController implements AutoCloseable {
                     reserve = liveEpisode.reserve();
                     bridge = liveEpisode.bridge();
                     episodeEnd = liveEpisode.end();
+                    rejectionHandOver = liveEpisode.rejectionHandOver();
                     rocketTransitionProof = liveProof;
                     publicationSource = liveSource;
                     publicationResources = liveResources;
@@ -557,6 +692,9 @@ public final class LocalGotoController implements AutoCloseable {
                         .map(branch -> entryScan.firstEntry(branch.states())).distinct()
                         .allMatch(entry -> permitsDangerousEntry(world, entrySource.state(), entry,
                                 movement, entryResources, allowExposedProgress, knownReturn, true));
+            } else if (windowRocket || attachedWindow) {
+                permitted = windowEntryPermitted(world, movement, publicationSource.state(), prefix, reserve,
+                        episodeEnd, publicationResources, allowExposedProgress, knownReturn, windowRocket);
             } else {
                 rejectedEntry = firstDangerousEntry(world, movement, publicationSource.state(), prefix, reserve,
                         episodeEnd);
@@ -572,6 +710,7 @@ public final class LocalGotoController implements AutoCloseable {
             }
         }
         synchronized (sync) {
+            expectedLatencyTicks = (int) Math.max(0, Math.min(8, sync.physicsTickVersion() - source.tick()));
             boolean controllerOpen = !closed;
             boolean routeCurrent = routeRevision == requestRouteRevision;
             boolean worldCurrent = sync.getWorld() == world;
@@ -612,7 +751,7 @@ public final class LocalGotoController implements AutoCloseable {
                 }
                 boolean admissionRequiresAirborne = rocket || !terminalArrival
                         && (requireAirborne || arrivalApproach);
-                var rocketLifetime = rocket
+                var rocketLifetime = rocket && !windowRocket
                         ? FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]) : null;
                 sync.publishFlightPrefix(owner, publicationSource, prefix, reserve, bridge,
                         admissionRoute, route, rocket ? () -> {
@@ -632,6 +771,22 @@ public final class LocalGotoController implements AutoCloseable {
             latest = new Result(source.tick(), source.generation(), source.epoch(), status,
                     prefix.size(), reserve.size(), rocket, workerRoute.cursor(), unpowered, powered);
         }
+    }
+
+    /** Unpowered body after the expected publication latency under the controls held now.
+     * Only a proof origin: the published controls are re-proved from the live body. */
+    private static PhysicsState predictedOrigin(World world, MovementParameters movement,
+            PhysicsState state, float yaw, float pitch, int ticks) {
+        if (state.onGround()) return state;
+        PhysicsState predicted = state;
+        for (int tick = 0; tick < ticks; tick++) {
+            var result = new GlidingPhysics(yaw, pitch, false, PlayerInput.NONE, movement).step(world,
+                    predicted, PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+            if (result.onGround() || result.collidedX() || result.collidedZ()) return state;
+            predicted = new PhysicsState(result.position(), result.velocity(), false,
+                    result.fallDistance(), PlayerPose.GLIDING);
+        }
+        return predicted;
     }
 
     private static boolean pursuitCoastNeedsRenewal(World world, MovementParameters movement,
@@ -886,8 +1041,9 @@ public final class LocalGotoController implements AutoCloseable {
         var initialBranches = rocketSearchBranches(initial, lifetime, handOverYaw != null);
         var branches = advanceRocketSearchBranches(world, movement,
                 initialBranches, fixed, 0, corridor, preserveFallMargin, validateRequest, handOverYaw);
-        if (branches == null)
+        if (branches == null) {
             return new PreparedEpisode(List.of(), List.of(), List.of(), initial);
+        }
         var nodes = List.of(new RocketSearchNode(controls, branches,
                 rocketSearchScore(branches, searchGoal, fixed, corridor, tracking, controls.size())));
         while (!nodes.isEmpty() && nodes.get(0).controls().size() < totalProofTicks) {
@@ -1153,8 +1309,9 @@ public final class LocalGotoController implements AutoCloseable {
             // full swept-body corridor validation still runs on every final branch.
             if (branch.lifetime() > 0 && checkedPoweredStates.add(next) && (next.onGround()
                     || corridor != null && !corridor.executionWitness()
-                    && distanceToRoute(corridor, waypoints, next.position()) > corridor.corridorRadius()))
+                    && distanceToRoute(corridor, waypoints, next.position()) > corridor.corridorRadius())) {
                 return null;
+            }
             advanced.add(new RocketBranch(branch.lifetime(), branch.acknowledgementDelay(),
                     next, next.onGround()));
         }

@@ -87,9 +87,23 @@ final class LowAltitudeFlightPlan {
         return submit(world, state, destination, parameters, false, false, false, context, yaw, false);
     }
 
+    /** Static travel prepares launch controls when it can, but may still deploy without them. */
+    static PlanFuture travel(World world, PhysicsState state, Vector3d destination,
+            MovementParameters parameters, boolean gliding, HazardRecovery.Context context) {
+        return submit(world, state, destination, parameters, gliding, false, false, context, null, false, true);
+    }
+
     private static PlanFuture submit(World world, PhysicsState state, Vector3d destination,
             MovementParameters parameters, boolean gliding, boolean emergency, boolean pursuit,
             HazardRecovery.Context context, Float launchYaw, boolean requireLaunchControl) {
+        return submit(world, state, destination, parameters, gliding, emergency, pursuit, context,
+                launchYaw, requireLaunchControl, requireLaunchControl);
+    }
+
+    private static PlanFuture submit(World world, PhysicsState state, Vector3d destination,
+            MovementParameters parameters, boolean gliding, boolean emergency, boolean pursuit,
+            HazardRecovery.Context context, Float launchYaw, boolean requireLaunchControl,
+            boolean prepareLaunchControl) {
         Vector3d goal = new Vector3d(destination);
         PlanFuture result = new PlanFuture();
         if (!admissible(state.position(), goal)) {
@@ -110,7 +124,8 @@ final class LowAltitudeFlightPlan {
                 WaypointFlightTarget route = launch == null || Thread.currentThread().isInterrupted() ? null
                         : emergency ? emergencyRoute(world, launch, parameters, context)
                         : pursuit ? LowAltitudePlanner.planPursuit(world, launch, goal, parameters, context)
-                        : LowAltitudePlanner.plan(world, launch, goal, parameters, context);
+                        : LowAltitudePlanner.plan(world, launch, goal, parameters, context,
+                                gliding && knownReturnReserve(world, launch, parameters, context));
                 if (launch != null && route == null) {
                     var reserve = HazardRecovery.assess(world, launch, parameters, context);
                     result.detail = reserve.admissible() ? "no validated corridor within search budget"
@@ -119,15 +134,18 @@ final class LowAltitudeFlightPlan {
                 xin.bbtt.flight.LocalGotoController.PreparedLaunch preparedLaunch = null;
                 boolean needsLaunchControl = !gliding && requireLaunchControl
                         && context.rocketFlightDurations().length > 0;
-                if (route != null && needsLaunchControl) {
+                boolean prepareLaunch = needsLaunchControl || !gliding && prepareLaunchControl
+                        && context.rocketFlightDurations().length > 0;
+                if (route != null && prepareLaunch) {
                     // Deployment's first travel step is unpowered; the next planner observation
                     // must already own complete controls rather than start a cold search in mid-air.
                     var firstGlide = new GlidingPhysics(yaw, pitch, false, PlayerInput.NONE, parameters)
                             .step(world, launch, PlayerPose.HALF_WIDTH, PlayerPose.STANDING.height());
                     if (!firstGlide.onGround() && FlightHazards.safeTravel(world, launch, firstGlide))
                         preparedLaunch = xin.bbtt.flight.LocalGotoController.prepareLaunch(world, parameters,
-                                state(firstGlide), route, goal, yaw, pitch, context);
-                    if (preparedLaunch == null) result.detail = "no complete launch control episode";
+                                state(firstGlide), route, goal, yaw, pitch, context, !needsLaunchControl);
+                    if (preparedLaunch == null && needsLaunchControl)
+                        result.detail = "no complete launch control episode";
                 }
                 Result planned = route == null || needsLaunchControl && preparedLaunch == null ? null
                         : new Result(route, state.position(), emergency ? route.goal() : goal, yaw, pitch,
@@ -150,6 +168,49 @@ final class LowAltitudeFlightPlan {
             result.finish(null, Status.BUSY);
         }
         return result;
+    }
+
+    /** Open-sky follow deploys without a corridor plan; its launch controls are prepared
+     * on the planner worker during the jump, against a pursuit corridor to the aim point. */
+    static CompletableFuture<Result> launchControls(World world,
+            PhysicsState state, Vector3d goal, MovementParameters parameters, HazardRecovery.Context context) {
+        var result = new CompletableFuture<Result>();
+        Vector3d aim = new Vector3d(goal);
+        try {
+            WORKER.execute(() -> {
+                try {
+                    Vector3d delta = new Vector3d(aim).sub(state.position());
+                    float yaw = (float) Math.toDegrees(Math.atan2(-delta.x, delta.z));
+                    PhysicsState launch = deployment(world, state, parameters, yaw, 0);
+                    if (launch == null) { result.complete(null); return; }
+                    var firstGlide = new GlidingPhysics(yaw, 0, false, PlayerInput.NONE, parameters)
+                            .step(world, launch, PlayerPose.HALF_WIDTH, PlayerPose.STANDING.height());
+                    if (firstGlide.onGround() || !FlightHazards.safeTravel(world, launch, firstGlide)) {
+                        result.complete(null);
+                        return;
+                    }
+                    // The pursuit corridor keeps the steering reserve above the entity's feet.
+                    var route = LowAltitudePlanner.planPursuit(world, launch, aim, parameters, context);
+                    var prepared = route == null ? null : xin.bbtt.flight.LocalGotoController.prepareLaunch(
+                            world, parameters, state(firstGlide), route, aim, yaw, 0, context);
+                    result.complete(prepared == null ? null
+                            : new Result(route, state.position(), aim, yaw, 0, prepared));
+                } catch (RuntimeException failure) {
+                    result.complete(null);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException busy) {
+            result.complete(null);
+        }
+        return result;
+    }
+
+    /** Mid-sea, the known-site reserve (not bounded stalled recovery) is the exposure policy. */
+    private static boolean knownReturnReserve(World world, PhysicsState state,
+            MovementParameters parameters, HazardRecovery.Context context) {
+        if (!KnownLandingReserve.nearLava(world, state)) return false;
+        return KnownLandingReserve.assess(world, state, parameters, context,
+                xin.bbtt.flight.DangerousEntryGate.knownSites(world, state, context), 10, 1).canContinue();
     }
 
     /** A distant shore requires only a loaded prefix plus a known return reserve.
@@ -239,7 +300,7 @@ final class LowAltitudeFlightPlan {
         return null;
     }
 
-    private static PhysicsState state(PhysicsResult result) {
+    static PhysicsState state(PhysicsResult result) {
         return new PhysicsState(result.position(), result.velocity(), result.onGround(), result.fallDistance(), result.pose());
     }
 

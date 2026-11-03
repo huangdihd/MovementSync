@@ -22,6 +22,9 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     private Completion completion = Completion.NORMAL;
     private xin.bbtt.physics.WaypointFlightTarget lowRoute;
     private xin.bbtt.flight.LocalGotoController.PreparedLaunch preparedLaunch;
+    // Open-sky follow takeoff: launch controls prepared while the jump is in progress.
+    private java.util.concurrent.CompletableFuture<LowAltitudeFlightPlan.Result> pendingLaunch;
+    private int pendingLaunchAirborneTicks;
     private Vector3d lowRouteDestination;
     private boolean lowPursuitRouteStale;
     private boolean capturingAirborneTarget;
@@ -36,10 +39,32 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     private static final double PURSUIT_RESULT_FRESHNESS_DISTANCE_SQUARED = 256;
     private static final double FIXED_ROUTE_DESTINATION_DISTANCE_SQUARED = 16;
     private static final int PURSUIT_PREDICTION_TICKS = 12;
+    private static final int PENDING_LAUNCH_TICKS = 6;
+    private static final double ARRIVAL_ROCKET_MIN_DISTANCE = 16;
+    private static final double STOPPED_TARGET_SPEED = .05;
+    // Successful live crossings kept at least 22 blocks of proven route ahead.
+    private static final double FORWARD_EXHAUSTION_DISTANCE = 16;
+    private static final double FORWARD_EXHAUSTION_GOAL_DISTANCE = 48;
+    private static final double RETURN_WAYPOINT_REACHED = 8;
+    // One brief proof is not executability: a replacement must hold for this long.
+    private static final long ROUTE_TRIAL_TICKS = 10;
+    // Planner latency in live play is up to about a second; the body crosses the gap meanwhile.
+    private static final int HELD_REPLAN_TICKS = 15;
+    private static final int MAX_PLANNING_LEAD_TICKS = 12;
     ElytraFlyMovement forFollow() { followOwned = true; return this; }
     private final xin.bbtt.flight.LocalGotoController localGoto = new xin.bbtt.flight.LocalGotoController();
     // A reserve return is not arrival at the original navigation destination.
     private Vector3d reserveReturnSite;
+    // Remaining flown-trail waypoints of a retraced return; null for a direct one.
+    private java.util.List<Vector3d> reserveReturnPath;
+    private xin.bbtt.physics.WaypointFlightTarget previousLowRoute;
+    private long lowRouteAcceptedPhysicsTick;
+    private int lowPlanSubmittedTick;
+    private int lastPlanningLatencyTicks = 8;
+    private long lowPlanSubmittedNanos;
+    private boolean replanAccepted;
+    private LowAltitudeFlightPlan.Result heldReplan;
+    private int heldReplanUntil;
     private boolean completedPlannedReturn;
     private boolean unsupportedGoalRejected;
     boolean completedPlannedReturn() { return completedPlannedReturn; }
@@ -51,6 +76,10 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     private final xin.bbtt.flight.LocalClimbHandoff climbHandoff = new xin.bbtt.flight.LocalClimbHandoff();
     private long lastClimbObservationTick = Long.MIN_VALUE;
     private long climbObservationContinuity = Long.MIN_VALUE;
+
+    private boolean staticTravel() {
+        return !followOwned && target instanceof xin.bbtt.physics.FixedFlightTarget;
+    }
 
     private boolean localClimbEnabled(MovementSync sync) {
         return !lowAltitude && !safeLandingLeg && !independentLanding && !emergencyLanding
@@ -107,6 +136,21 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                         "minecraft:the_end".equals(sync.getRecoveryDimension()), false)
                         == xin.bbtt.flight.ScopeRouter.Route.LOCAL;
     }
+    /** An attached rocket cannot be steered off for a whole lifetime. Near the goal, or a
+     * stopped entity, that lifetime carries the body past the landing it is about to begin;
+     * an arrival short of the goal walks the remainder instead. */
+    private boolean arrivalRocketAllowed(PhysicsState state) {
+        // Lava keeps its escape thrust; walking the remainder is not available there.
+        if (xin.bbtt.physics.KnownLandingReserve.nearLava(MovementSync.INSTANCE.getWorld(), state)) return true;
+        Vector3d p = state.position(), q = target.position();
+        boolean near = Math.hypot(q.x - p.x, q.z - p.z) <= ARRIVAL_ROCKET_MIN_DISTANCE;
+        // A moving entity is pursued at a lag; only one stopped on the ground is about to be
+        // landed beside. One held in the air still needs thrust to stay at its height.
+        if (target instanceof xin.bbtt.physics.EntityFlightTarget entity)
+            return !(near && entity.landed() && entity.pursuitSpeed() < STOPPED_TARGET_SPEED);
+        return !near;
+    }
+
     private boolean localFollowEnabled(MovementSync sync) {
         return (followOwned || target instanceof xin.bbtt.physics.EntityFlightTarget)
                 && !safeLandingLeg && !independentLanding && !emergencyLanding
@@ -128,6 +172,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     ElytraFlyMovement withLowAltitudePlan(LowAltitudeFlightPlan.Result result) {
         lowRoute = result.route();
         preparedLaunch = result.preparedLaunch();
+        MovementSync.getLogger().info("Low-altitude plan accepted: preparedLaunch={}", preparedLaunch != null);
         lowRouteDestination = new Vector3d(result.destination());
         // Follow's deployment plan uses its closing-time aim, not a fixed-tick forecast.
         lowRoutePredictionTicks = -1;
@@ -261,8 +306,24 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     && (!preparedLaunch.matches(recoveryContext(movementSync))
                             || !movementSync.fireworkRequestReady())) {
                 preparedLaunch = null;
-                finish(false);
-                return;
+                // Static travel only prepared its launch opportunistically; deploy and
+                // let the live controller search, as it would without a preparation.
+                if (!staticTravel()) {
+                    finish(false);
+                    return;
+                }
+            }
+            if (!movementSync.isGliding() && preparedLaunch == null && lowRoute == null
+                    && movementSync.onGround.get() && localFollowEnabled(movementSync)
+                    && target instanceof xin.bbtt.physics.EntityFlightTarget) {
+                var state = new PhysicsState(movementSync.position.get(), movementSync.velocity.get(),
+                        true, movementSync.fallDistance.get());
+                var aim = new xin.bbtt.physics.LocalLookaheadSolver.MovingTarget(
+                        xin.bbtt.physics.WaypointFlightTarget.pursuitAim(target, state), target.velocity())
+                        .predict(PURSUIT_PREDICTION_TICKS);
+                pendingLaunch = LowAltitudeFlightPlan.launchControls(movementSync.getWorld(), state, aim,
+                        movementSync.getMovementParameters(), recoveryContext(movementSync));
+                pendingLaunchAirborneTicks = 0;
             }
             lifecycle.init(movementSync);
             observedVanillaAirborne = movementSync.isGliding();
@@ -279,6 +340,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             long epoch = sync.flightControlEpoch();
             if (returnControlEpoch == epoch) return;
             reserveReturnSite = null;
+            reserveReturnPath = null;
             completedPlannedReturn = false;
             returnEpisodeSubmitted = false;
             lastReturnPreviewTick = Long.MIN_VALUE;
@@ -296,7 +358,46 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                 || reserve.returnSite() == null) return false;
         preparedLaunch = null;
         reserveReturnSite = reserve.returnSite();
+        var path = reserve.returnPath();
+        reserveReturnPath = path == null ? null : new java.util.ArrayList<>(path);
         return true;
+    }
+
+    private boolean installReturnSite(xin.bbtt.physics.KnownLandingReserve.Result reserve) {
+        if (reserveReturnSite != null || reserve.status() != xin.bbtt.physics.KnownLandingReserve.Status.VALID
+                || reserve.returnSite() == null) return false;
+        preparedLaunch = null;
+        reserveReturnSite = reserve.returnSite();
+        var path = reserve.returnPath();
+        reserveReturnPath = path == null ? null : new java.util.ArrayList<>(path);
+        return true;
+    }
+
+    /** Retrace the flown trail: drop the waypoints already reached, keep the rest in order. */
+    private java.util.List<Vector3d> returnWaypoints(Vector3d position) {
+        var points = new java.util.ArrayList<Vector3d>();
+        points.add(position);
+        if (reserveReturnPath != null) {
+            while (reserveReturnPath.size() > 1 && Math.hypot(reserveReturnPath.get(0).x - position.x,
+                    reserveReturnPath.get(0).z - position.z) <= RETURN_WAYPOINT_REACHED)
+                reserveReturnPath.remove(0);
+            points.addAll(reserveReturnPath);
+        } else points.add(reserveReturnSite);
+        return points;
+    }
+
+    /** The partial route's proven end is near and no replan has extended it. */
+    private boolean forwardExhausted(xin.bbtt.world.World world, PhysicsState state) {
+        var route = lowRoute;
+        if (route == null || lowPursuitRouteStale) return false;
+        var points = route.waypoints();
+        Vector3d end = points.get(points.size() - 1), goal = target.position();
+        Vector3d p = state.position();
+        // Near the destination a partial end is the approach, not an exhausted crossing.
+        if (Math.hypot(goal.x - end.x, goal.z - end.z) <= 2
+                || Math.hypot(goal.x - p.x, goal.z - p.z) <= FORWARD_EXHAUSTION_GOAL_DISTANCE) return false;
+        return Math.hypot(end.x - p.x, end.z - p.z) <= FORWARD_EXHAUSTION_DISTANCE
+                && xin.bbtt.physics.KnownLandingReserve.nearLava(world, state);
     }
 
     /** Goal knowledge is independent of return fuel. Unknown footprint is not negative evidence. */
@@ -532,6 +633,10 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             boolean retainedTrigger = knownReturn && startingReturn && installResourceReturn(retainedReturn);
             boolean freshReserve = reserveReport.status() == xin.bbtt.flight.ReserveMonitor.Status.SAFE
                     && knownReserve != null;
+            // The policy is a known return at any time: once the proven route runs out over
+            // lava without a replacement, turn back while the reserve still names the site.
+            boolean forwardExhausted = knownReturn && startingReturn && !retainedTrigger && freshReserve
+                    && forwardExhausted(movementSync.getWorld(), state) && installReturnSite(knownReserve);
             if (knownReturn && reserveReport.status() != xin.bbtt.flight.ReserveMonitor.Status.STALE
                     && reserveReport.status() != xin.bbtt.flight.ReserveMonitor.Status.UNKNOWN)
                 installResourceReturn(knownReserve);
@@ -543,7 +648,8 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                 var triggerReserve = retainedTrigger ? retainedReturn : knownReserve;
                 var triggerReport = retainedTrigger ? reserveMonitor.returnIntentReport() : reserveReport;
                 var triggerResources = retainedTrigger ? reserveMonitor.returnIntentResources() : resources;
-                String trigger = xin.bbtt.flight.ReserveMonitor.returnTrigger(triggerReserve);
+                String trigger = forwardExhausted ? "FORWARD_EXHAUSTED"
+                        : xin.bbtt.flight.ReserveMonitor.returnTrigger(triggerReserve);
                 MovementSync.getLogger().info("Planned return: trigger={}, retained={}, tick={}, observation={}, "
                                 + "state={}, goal={}, site={}, distance={}, reserve={}, "
                                 + "rocketFlights={}, cooldown={}, attached={}, boost={}, "
@@ -560,7 +666,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             if (reserveReturnSite != null) {
                 Vector3d returnDelta = new Vector3d(reserveReturnSite).sub(state.position());
                 var escapeRoute = new xin.bbtt.physics.WaypointFlightTarget(
-                        java.util.List.of(state.position(), reserveReturnSite), reserveReturnSite, false);
+                        returnWaypoints(state.position()), reserveReturnSite, false);
                 movementSync.registerForwardFlightEmergency(this, controlSource,
                         (float) Math.toDegrees(Math.atan2(-returnDelta.x, returnDelta.z)), escapeRoute);
                 // A valid episode owns steering. Keep local control available for a
@@ -598,6 +704,16 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                 }
                 return;
             }
+            var executed = localGoto.latest();
+            if (previousLowRoute != null && executed != null && executed.tick() >= lowRouteAcceptedPhysicsTick) {
+                if (executed.status() == xin.bbtt.flight.LocalGotoController.Status.UNPROVEN) {
+                    MovementSync.getLogger().info("Low-altitude route reverted: replacement unproven at tick={}, restoring {}",
+                            executed.tick(), previousLowRoute.waypoints());
+                    lowRoute = previousLowRoute;
+                    localGoto.observeRoute(movementSync, this, lowRoute);
+                    previousLowRoute = null;
+                } else if (executed.tick() - lowRouteAcceptedPhysicsTick >= ROUTE_TRIAL_TICKS) previousLowRoute = null;
+            }
             // Revoke stale navigation geometry, not local control. The fresh live-goal
             // request must prove its own swept episode while the replacement planner runs;
             // otherwise an unpowered bridge can exhaust all lift before a route arrives.
@@ -614,21 +730,46 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             // Non-null tracking also keeps touchdown disabled throughout this prefix.
             if (localClimb && tracking != null)
                 tracking = new xin.bbtt.physics.LocalLookaheadSolver.MovingTarget(route.goal(), target.velocity());
+            boolean directLaunch = false;
+            var launchRoute = route;
+            if (pendingLaunch != null && movementSync.isGliding() && !state.onGround()) {
+                // The deployment window is a few ticks; a later preparation would be stale.
+                if (preparedLaunch != null || lowRoute != null) {
+                    pendingLaunch.cancel(false);
+                    pendingLaunch = null;
+                } else if (pendingLaunch.isDone()) {
+                    var prepared = pendingLaunch.getNow(null);
+                    if (prepared != null) {
+                        // Publish against the pursuit corridor the controls were proved in.
+                        preparedLaunch = prepared.preparedLaunch();
+                        launchRoute = prepared.route();
+                        directLaunch = true;
+                    }
+                    pendingLaunch = null;
+                } else if (++pendingLaunchAirborneTicks > PENDING_LAUNCH_TICKS) {
+                    pendingLaunch.cancel(false);
+                    pendingLaunch = null;
+                }
+            }
             if (preparedLaunch != null) {
                 var launch = preparedLaunch;
                 preparedLaunch = null;
-                if (localFollow && !lowPursuitRouteStale && route == lowRoute
-                        && equipmentAction != xin.bbtt.inventory.InventoryManager.ElytraAction.WAITING
-                        && localGoto.publishLaunch(movementSync, this, controlSource, launch, route, goal,
-                                resources, () -> lifecycle.execute(movementSync,
-                                        new ElytraFlightController.Decision(movementSync.yaw.get(),
-                                                movementSync.pitch.get(), true,
-                                                ElytraFlightController.Phase.CRUISE), equipmentAction))) return;
+                boolean eligible = (localFollow || staticTravel())
+                        && (directLaunch || !lowPursuitRouteStale && route == lowRoute)
+                        && equipmentAction != xin.bbtt.inventory.InventoryManager.ElytraAction.WAITING;
+                boolean published = eligible && localGoto.publishLaunch(movementSync, this, controlSource, launch,
+                        launchRoute, goal, resources, () -> lifecycle.execute(movementSync,
+                                new ElytraFlightController.Decision(movementSync.yaw.get(),
+                                        movementSync.pitch.get(), true,
+                                        ElytraFlightController.Phase.CRUISE), equipmentAction));
+                MovementSync.getLogger().info("Prepared launch: tick={} direct={} eligible={} published={} routeStale={} sameRoute={} equipment={}",
+                        controlSource.tick(), directLaunch, eligible, published, lowPursuitRouteStale, route == lowRoute, equipmentAction);
+                if (published) return;
             }
             movementSync.registerForwardFlightEmergency(this, controlSource, heading, route);
             localGoto.request(movementSync, this, controlSource, route, localClimb ? route.goal() : goal,
                     !movementSync.hasAttachedFirework() && lifecycle.rocketCooldown() == 0
-                            && movementSync.countHotbarFireworks() > 0,
+                            && movementSync.countHotbarFireworks() > 0 && arrivalRocketAllowed(state),
                     () -> lifecycle.execute(movementSync, new ElytraFlightController.Decision(
                             movementSync.yaw.get(), movementSync.pitch.get(), true,
                             ElytraFlightController.Phase.CRUISE), equipmentAction), tracking, resources,
@@ -1436,40 +1577,43 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
         Vector3d endpoint = pursuit
                 ? new Vector3d(pursuitObservation).fma(predictionTicks, target.velocity())
                 : target.aim(state);
+        if (heldReplan != null && !pursuit) {
+            var held = heldReplan;
+            if (flightTicks > heldReplanUntil || held.route().passedEndpoint(state.position())) heldReplan = null;
+            else runIfCurrent(() -> {
+                if (!isFinished() && acceptLowRoute(sync, state, held, endpoint, lowPlanPredictionTicks, false)) {
+                    MovementSync.getLogger().info("Low-altitude replan bound after hold: tick={} position={}",
+                            flightTicks, state.position());
+                    heldReplan = null;
+                }
+            });
+        }
         if (lowPlan != null && lowPlan.isDone()) {
             var result = lowPlan.getNow(null);
+            if (!pursuit && lowPlan instanceof LowAltitudeFlightPlan.PlanFuture planned)
+                MovementSync.getLogger().info("Low-altitude replan: tick={} waited={} ticks/{} ms status={} detail={} route={}",
+                        flightTicks, flightTicks - lowPlanSubmittedTick, (System.nanoTime() - lowPlanSubmittedNanos) / 1_000_000,
+                        planned.status(), planned.detail(),
+                        result == null ? null : result.route().waypoints().size() + (result.route().partial() ? " partial" : ""));
+            if (!pursuit) lastPlanningLatencyTicks = flightTicks - lowPlanSubmittedTick;
             int resultPredictionTicks = lowPlanPredictionTicks;
             Vector3d resultEndpoint = pursuit
                     ? new Vector3d(pursuitObservation).fma(resultPredictionTicks, target.velocity()) : endpoint;
             lowPlan = null;
+            replanAccepted = false;
             runIfCurrent(() -> {
                 if (isFinished()) return;
-                // Legacy waypoint lists have no corridor certificate to reconcile;
-                // planner-backed routes must bind their cursor to the actual body.
-                // A worker may legitimately take several moving-target ticks. Publish a
-                // still-forward result only when its certified geometry reconciles to the live
-                // body and remains within the same endpoint freshness bound used for replanning.
-                double freshnessDistanceSquared = pursuit
-                        ? PURSUIT_RESULT_FRESHNESS_DISTANCE_SQUARED
-                        : FIXED_ROUTE_DESTINATION_DISTANCE_SQUARED;
-                if (result != null && (emergencyLanding
-                        || result.destination().distanceSquared(resultEndpoint)
-                                <= freshnessDistanceSquared)
-                        && (!result.route().terrainValidated() || result.route().reconcile(sync.getWorld(), state))
-                        && !result.route().passedEndpoint(state.position())
-                        && (!pursuit || !passedPursuitEndpoint(result.route(), state.position()))) {
-                    preparedLaunch = null;
-                    localGoto.observeRoute(sync, this, result.route());
-                    lowRoute = result.route();
-                    lowRouteDestination = new Vector3d(result.destination());
-                    lowRoutePredictionTicks = resultPredictionTicks;
-                    lowPursuitRouteStale = false;
-                    lowRouteAcceptedTick = flightTicks;
-                    // Match deployment's refresh phase; an accepted route starts a new cycle.
-                    lowPlanTicks = 1;
-                    if (lowRoute.pursuit()) lowRoute.follow(target, result.destination());
-                }
+                replanAccepted = acceptLowRoute(sync, state, result, resultEndpoint, resultPredictionTicks, pursuit);
             });
+            // The body moved while the worker searched: keep a still-forward static result and
+            // retry binding as the body enters its corridor, instead of discarding it.
+            heldReplan = !pursuit && !replanAccepted && result != null && result.route().terrainValidated()
+                    && !result.route().passedEndpoint(state.position()) ? result : null;
+            heldReplanUntil = flightTicks + HELD_REPLAN_TICKS;
+            if (!pursuit && result != null && !replanAccepted)
+                MovementSync.getLogger().info("Low-altitude replan not bound: tick={} position={} destinationShift={} routeStart={}",
+                        flightTicks, state.position(), Math.sqrt(result.destination().distanceSquared(resultEndpoint)),
+                        result.route().waypoints().get(0));
         }
         // Resource changes alter the next planning horizon, not observed target drift.
         // Compare each route against the horizon that produced its destination.
@@ -1492,14 +1636,71 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                         && lowRoute.goal().distanceSquared(endpoint)
                                 > FIXED_ROUTE_DESTINATION_DISTANCE_SQUARED)) {
             lowPlanPredictionTicks = predictionTicks;
+            lowPlanSubmittedTick = flightTicks;
+            lowPlanSubmittedNanos = System.nanoTime();
             lowPlan = emergencyLanding ? LowAltitudeFlightPlan.emergency(sync.getWorld(), state,
                     sync.getMovementParameters(), planningResources)
                     : pursuit && target instanceof xin.bbtt.physics.EntityFlightTarget entity && !entity.gliding()
                             ? LowAltitudeFlightPlan.pursuit(sync.getWorld(), state, endpoint,
                                     sync.getMovementParameters(), true, planningResources)
-                    : LowAltitudeFlightPlan.submit(sync.getWorld(), state, endpoint,
+                    : LowAltitudeFlightPlan.submit(sync.getWorld(), planningOrigin(sync, state), endpoint,
                             sync.getMovementParameters(), true, planningResources);
         }
+    }
+
+    /** Search from where the body will be when the worker answers: the last observed latency
+     * under the current controls. An unsafe or grounded extrapolation keeps the live state. */
+    private PhysicsState planningOrigin(MovementSync sync, PhysicsState state) {
+        int lead = Math.min(MAX_PLANNING_LEAD_TICKS, Math.max(0, lastPlanningLatencyTicks));
+        var parameters = sync.getMovementParameters();
+        PhysicsState predicted = state;
+        for (int tick = 0; tick < lead; tick++) {
+            var next = new xin.bbtt.physics.GlidingPhysics(sync.yaw.get(), sync.pitch.get(), false,
+                    xin.bbtt.physics.PlayerInput.NONE, parameters).step(sync.getWorld(), predicted,
+                    xin.bbtt.physics.PlayerPose.HALF_WIDTH, xin.bbtt.physics.PlayerPose.GLIDING.height());
+            if (next.onGround() || next.collidedX() || next.collidedZ()
+                    || !xin.bbtt.physics.FlightHazards.safeTravel(sync.getWorld(), predicted, next)) return state;
+            predicted = LowAltitudeFlightPlan.state(next);
+        }
+        return predicted;
+    }
+
+    /** Legacy waypoint lists have no corridor certificate to reconcile;
+     * planner-backed routes must bind their cursor to the actual body.
+     * A worker may legitimately take several moving-target ticks. Publish a
+     * still-forward result only when its certified geometry reconciles to the live
+     * body and remains within the same endpoint freshness bound used for replanning. */
+    private boolean acceptLowRoute(MovementSync sync, PhysicsState state, LowAltitudeFlightPlan.Result result,
+            Vector3d resultEndpoint, int resultPredictionTicks, boolean pursuit) {
+        double freshnessDistanceSquared = pursuit
+                ? PURSUIT_RESULT_FRESHNESS_DISTANCE_SQUARED
+                : FIXED_ROUTE_DESTINATION_DISTANCE_SQUARED;
+        if (result != null && (emergencyLanding
+                || result.destination().distanceSquared(resultEndpoint)
+                        <= freshnessDistanceSquared)
+                && (!result.route().terrainValidated() || result.route().reconcile(sync.getWorld(), state))
+                && !result.route().passedEndpoint(state.position())
+                && (!pursuit || !passedPursuitEndpoint(result.route(), state.position()))) {
+            preparedLaunch = null;
+            var executing = localGoto.latest();
+            // A geometric replacement may demand a manoeuvre the controller cannot fly
+            // from here; keep the route it was executing until the new one is proven.
+            previousLowRoute = !pursuit && lowRoute != null && executing != null
+                    && executing.status() == xin.bbtt.flight.LocalGotoController.Status.SAFE_PREFIX
+                    ? lowRoute : null;
+            lowRouteAcceptedPhysicsTick = sync.physicsTickVersion();
+            localGoto.observeRoute(sync, this, result.route());
+            lowRoute = result.route();
+            lowRouteDestination = new Vector3d(result.destination());
+            lowRoutePredictionTicks = resultPredictionTicks;
+            lowPursuitRouteStale = false;
+            lowRouteAcceptedTick = flightTicks;
+            // Match deployment's refresh phase; an accepted route starts a new cycle.
+            lowPlanTicks = 1;
+            if (lowRoute.pursuit()) lowRoute.follow(target, result.destination());
+            return true;
+        }
+        return false;
     }
 
     static int pursuitPredictionTicks(xin.bbtt.physics.HazardRecovery.Context resources) {
@@ -1652,6 +1853,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
 
     private void finish(boolean arrived) {
         preparedLaunch = null;
+        if (pendingLaunch != null) { pendingLaunch.cancel(false); pendingLaunch = null; }
         arrived = arrived && !unsupportedGoalRejected;
         // A rejected steering candidate is not a physical stop for cancellation.
         if (independentLanding && !GroundedFlightStop.stopped(MovementSync.INSTANCE)) return;
@@ -1686,6 +1888,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     @Override
     public void onStop() {
         preparedLaunch = null;
+        if (pendingLaunch != null) { pendingLaunch.cancel(false); pendingLaunch = null; }
         localGoto.close();
         MovementSync.INSTANCE.revokeFlightControls(this);
         // Cancelling steering must not fabricate a landing or switch off airborne physics.

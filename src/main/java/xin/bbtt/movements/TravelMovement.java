@@ -319,8 +319,12 @@ public final class TravelMovement extends Movement {
                 });
                 return;
             }
+            // Touching down within the flight's arrival radius but on the wrong block height
+            // (a ledge beside the goal) is a short walk, not a failed navigation.
             if (currentChild instanceof ElytraFlyMovement flight
-                    && flight.completion() == ElytraFlyMovement.Completion.FAILED) {
+                    && flight.completion() == ElytraFlyMovement.Completion.FAILED
+                    && !(movementSync.onGround.get() && Math.hypot(movementSync.position.get().x - (goal.x + .5),
+                            movementSync.position.get().z - (goal.z + .5)) <= TAKEOFF_SEARCH_RADIUS)) {
                 abortTravel(movementSync, "flight leg failed before destination arrival");
                 return;
             }
@@ -497,7 +501,7 @@ public final class TravelMovement extends Movement {
                                 0, sync.hasAttachedFirework(), sync.getLandingMemory()), relocatedYaw);
                 return true;
             }
-            lowPlan = LowAltitudeFlightPlan.submit(sync.getWorld(),
+            lowPlan = LowAltitudeFlightPlan.travel(sync.getWorld(),
                     new xin.bbtt.physics.PhysicsState(sync.position.get(), sync.velocity.get(), sync.onGround.get(), sync.fallDistance.get()),
                     new Vector3d(goal.x + .5, goal.y, goal.z + .5), sync.getMovementParameters(), sync.isGliding(),
                     new xin.bbtt.physics.HazardRecovery.Context(sync.inventoryManager.getHotbarFireworkFlightDurations(),

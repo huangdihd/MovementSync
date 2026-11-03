@@ -15,12 +15,21 @@ public final class LandingMemory {
     private Vector3d lastLanding;
     private String dimension;
     private int sampleOffset;
+    // The body's own path since it left supported ground: flown, hence clear, even after
+    // its chunks unload. Engineering bounds: a point every 6 blocks, about 3 km in all.
+    private static final double TRAIL_SPACING = 6;
+    private static final int TRAIL_POINTS = 512;
+    private static final double TRAIL_CAPTURE = 12;
+    private Vector3d trailSite;
+    private final java.util.ArrayList<Vector3d> trail = new java.util.ArrayList<>();
 
     public synchronized void clear() {
         sites.clear();
         takeoff = null;
         lastLanding = null;
         sampleOffset = 0;
+        trailSite = null;
+        trail.clear();
     }
 
     /**
@@ -51,9 +60,36 @@ public final class LandingMemory {
     public synchronized void landed(World world, Vector3d position) {
         Vector3d site = ElytraFlightController.landingSite(world, position.x, position.z, position.y);
         if (site != null) lastLanding = site;
+        departure(world, position);
+    }
+
+    /** Start a new trail from the supported ground underfoot; an airborne call keeps the old one. */
+    public synchronized void departure(World world, Vector3d position) {
+        Vector3d site = ElytraFlightController.landingSite(world, position.x, position.z, position.y);
+        if (site == null || position.y - site.y > 1) return;
+        trailSite = site;
+        trail.clear();
+    }
+
+    /** Reverse of the flown trail back to its departure site, or null when the body is off it. */
+    public synchronized java.util.List<Vector3d> returnTrail(Vector3d position) {
+        if (trailSite == null || trail.size() >= TRAIL_POINTS) return null;
+        Vector3d last = trail.isEmpty() ? trailSite : trail.get(trail.size() - 1);
+        if (Math.hypot(last.x - position.x, last.z - position.z) > TRAIL_CAPTURE) return null;
+        var path = new java.util.ArrayList<Vector3d>(trail.size() + 1);
+        for (int i = trail.size() - 1; i >= 0; i--) path.add(new Vector3d(trail.get(i)));
+        path.add(new Vector3d(trailSite));
+        return path;
+    }
+
+    private void extendTrail(Vector3d position) {
+        if (trailSite == null || trail.size() >= TRAIL_POINTS) return;
+        Vector3d last = trail.isEmpty() ? trailSite : trail.get(trail.size() - 1);
+        if (last.distance(position) >= TRAIL_SPACING) trail.add(new Vector3d(position));
     }
 
     public synchronized void observe(World world, Vector3d position) {
+        extendTrail(position);
         remember(ElytraFlightController.landingSite(world, position.x, position.z, position.y));
         // Engineering budget: one underfoot + at most nine nearby probes per observation.
         // Start at each chunk's centre; rotate through all 16x16 column offsets in

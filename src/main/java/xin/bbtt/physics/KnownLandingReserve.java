@@ -135,10 +135,22 @@ public final class KnownLandingReserve {
      */
     public record Result(Status status, Vector3d returnSite, int requiredRockets,
                          int safetyMarginRockets, int surplusRockets,
-                         boolean resourcesValid, boolean geometryValid) {
-        public Result { returnSite = returnSite == null ? null : new Vector3d(returnSite); }
+                         boolean resourcesValid, boolean geometryValid, java.util.List<Vector3d> returnPath) {
+        public Result {
+            returnSite = returnSite == null ? null : new Vector3d(returnSite);
+            returnPath = returnPath == null ? null : returnPath.stream().map(Vector3d::new).toList();
+        }
+        public Result(Status status, Vector3d returnSite, int requiredRockets, int safetyMarginRockets,
+                int surplusRockets, boolean resourcesValid, boolean geometryValid) {
+            this(status, returnSite, requiredRockets, safetyMarginRockets, surplusRockets,
+                    resourcesValid, geometryValid, null);
+        }
         @Override public Vector3d returnSite() {
             return returnSite == null ? null : new Vector3d(returnSite);
+        }
+        /** Waypoints back to the site when the return retraces the flown trail; null for a direct return. */
+        @Override public java.util.List<Vector3d> returnPath() {
+            return returnPath == null ? null : returnPath.stream().map(Vector3d::new).toList();
         }
         /** False means the gate must not authorize new irreversible exposure. */
         public boolean canContinue() { return status == Status.VALID && surplusRockets > 0; }
@@ -210,9 +222,41 @@ public final class KnownLandingReserve {
                 if (firstFailure == null) firstFailure = candidate;
             }
             if (firstFailure != null) answer[0] = firstFailure;
+            Result trail = trailReturn(world, state, resources, confirmationDelayTicks, safetyMarginRockets);
+            if (trail != null) {
+                answer[0] = trail;
+                return true;
+            }
             return false;
         });
         return answer[0];
+    }
+
+    /** A direct corridor ignores the way the body came: mid-sea the departure shore is out of view
+     * distance, and a straight line can cross an island the flight went around. The flown trail is
+     * known clear even unloaded; only the short hop back onto it needs loaded geometry. */
+    private static Result trailReturn(World world, PhysicsState state, HazardRecovery.Context resources,
+            int confirmationDelayTicks, int safetyMarginRockets) {
+        if (resources.memory() == null) return null;
+        var path = resources.memory().returnTrail(state.position());
+        if (path == null || !corridor(world, state.position(), path.get(0))) return null;
+        double distance = 0, top = state.position().y;
+        Vector3d previous = state.position();
+        for (Vector3d point : path) {
+            distance += Math.hypot(point.x - previous.x, point.z - previous.z);
+            top = Math.max(top, point.y);
+            previous = point;
+        }
+        if (distance > MAX_DISTANCE) return null;
+        Vector3d first = path.get(0);
+        double dx = first.x - state.position().x, dz = first.z - state.position().z, hop = Math.hypot(dx, dz);
+        double away = hop == 0 ? 0 : Math.max(0, -(state.velocity().x * dx + state.velocity().z * dz) / hop);
+        int[] flights = resources.rocketFlightDurations();
+        int count = FireworkSchedule.reserveRockets(flights, resources.cooldownTicks(),
+                resources.guaranteedBoostTicks(), confirmationDelayTicks, distance, top - state.position().y, away);
+        if (count < 0) return null;
+        return new Result(Status.VALID, path.get(path.size() - 1), count, safetyMarginRockets,
+                flights.length - count - safetyMarginRockets, true, true, path);
     }
 
     private static Result failure(Status status, Vector3d site, int margin, boolean resources, boolean geometry) {

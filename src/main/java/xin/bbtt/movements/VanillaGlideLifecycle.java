@@ -42,6 +42,7 @@ final class VanillaGlideLifecycle {
     void init(MovementSync sync) {
         // Remember an inherited glide before physics can land it between action ticks.
         sync.getLandingMemory().takeoff(sync.getWorld(), sync.position.get());
+        sync.getLandingMemory().departure(sync.getWorld(), sync.position.get());
         sync.getLandingMemory().observe(sync.getWorld(), sync.position.get());
         airborne = sync.isGliding();
         if (!airborne) sync.clearInput();

@@ -45,6 +45,7 @@ public final class LowAltitudePlanner {
     private static final class Budget {
         int checks;
         HazardRecovery.Context context = HazardRecovery.Context.EMPTY;
+        boolean knownReturn;
         final CompletableFuture<?> cancellation;
         Budget(CompletableFuture<?> cancellation) { this.cancellation = cancellation; }
         boolean cancelled() {
@@ -86,8 +87,17 @@ public final class LowAltitudePlanner {
 
     public static WaypointFlightTarget plan(World world, PhysicsState initial, Vector3d goal,
             MovementParameters movement, HazardRecovery.Context context) {
+        return plan(world, initial, goal, movement, context, false);
+    }
+
+    /** knownReturn: the caller holds a valid known-site return reserve for this state, which
+     * replaces the bounded stalled-recovery entry proof mid-sea (both shores out of rollout reach).
+     * Corridor geometry and hazard clearance are unchanged. */
+    public static WaypointFlightTarget plan(World world, PhysicsState initial, Vector3d goal,
+            MovementParameters movement, HazardRecovery.Context context, boolean knownReturn) {
         Budget budget = new Budget(null);
         budget.context = Objects.requireNonNull(context);
+        budget.knownReturn = knownReturn;
         return search(world, initial, new Vector3d(Objects.requireNonNull(goal)), movement, budget);
     }
 
@@ -169,7 +179,8 @@ public final class LowAltitudePlanner {
         if (!goal.isFinite() || !initial.position().isFinite() || !initial.velocity().isFinite()
                 || !Double.isFinite(initial.fallDistance()) || initial.onGround()) return null;
         Vector3d origin = initial.position();
-        if (!HazardRecovery.assess(world, initial, movement, budget.context).admissible()) return null;
+        if (!budget.knownReturn
+                && !HazardRecovery.assess(world, initial, movement, budget.context).admissible()) return null;
         Clearance clearance = clearance(initial, movement);
         double horizontal = clearance.horizontal(), vertical = clearance.vertical();
         if (!clear(world, origin, origin, horizontal, vertical)) return null;
