@@ -32,6 +32,10 @@ public final class LowAltitudePlanner {
     private static final int MAX_EXPANSIONS = 4096;
     private static final int MAX_CHECKS = 160000;
     private static final double GRID = 2;
+    // Over lava, a rocket climb needs headroom: under a lower roof every powered
+    // escape collides, so a slow body there can only sink. Not entered by search.
+    private static final int LAVA_PROBE_DEPTH = 12;
+    private static final double LAVA_HEADROOM = 10;
     private static final World EMPTY = new World();
     private record Clearance(double horizontal, double vertical, double corridor) {}
     private static final ThreadPoolExecutor WORKER = new ThreadPoolExecutor(1, 1, 0,
@@ -46,6 +50,14 @@ public final class LowAltitudePlanner {
         int checks;
         HazardRecovery.Context context = HazardRecovery.Context.EMPTY;
         boolean knownReturn;
+        boolean lavaRoof;
+        // Headroom is a planning preference, not a body proof: one sample per block.
+        final Map<Key, Boolean> roofs = new HashMap<>();
+        boolean roofed(World world, Vector3d p) {
+            return lavaRoof && roofs.computeIfAbsent(new Key((int) Math.floor(p.x),
+                    (int) Math.floor(p.y), (int) Math.floor(p.z)),
+                    k -> roofedOverLava(world, k.x(), k.y(), k.z()));
+        }
         final CompletableFuture<?> cancellation;
         Budget(CompletableFuture<?> cancellation) { this.cancellation = cancellation; }
         boolean cancelled() {
@@ -184,6 +196,8 @@ public final class LowAltitudePlanner {
         Clearance clearance = clearance(initial, movement);
         double horizontal = clearance.horizontal(), vertical = clearance.vertical();
         if (!clear(world, origin, origin, horizontal, vertical)) return null;
+        // Already beneath a low roof: the way out may itself be roofed.
+        budget.lavaRoof = !roofedOverLava(world, origin);
         boolean landing = landing(world, goal);
         boolean blockedLanding = supported(world, goal) && !landing;
         PriorityQueue<Node> open = new PriorityQueue<>(Comparator.comparingDouble(Node::estimate));
@@ -216,7 +230,8 @@ public final class LowAltitudePlanner {
                     Vector3d p = new Vector3d(origin).add(key.x() * GRID, key.y() * GRID, key.z() * GRID);
                     double cost = node.cost() + GRID * Math.sqrt(dx * dx + dy * dy + dz * dz);
                     if (cost >= costs.getOrDefault(key, Double.POSITIVE_INFINITY)) continue;
-                    if (!cells.computeIfAbsent(key, k -> clear(world, p, p, horizontal, vertical))) continue;
+                    if (!cells.computeIfAbsent(key, k -> clear(world, p, p, horizontal, vertical)
+                            && !budget.roofed(world, p))) continue;
                     if (!lineOfSight(world, node.position(), p, horizontal, vertical, budget)) continue;
                     Node child = new Node(key, p, node, cost, cost + p.distance(goal));
                     costs.put(key, cost);
@@ -246,6 +261,7 @@ public final class LowAltitudePlanner {
             if (!budget.take()) return false;
             Vector3d next = new Vector3d(from).lerp(to, (double) i / steps);
             if (!clear(world, previous, next, horizontal, vertical)) return false;
+            if (budget.roofed(world, next)) return false;
             // Geometric samples are not executable states: assigning the launch
             // velocity/inventory to each would invent resource replenishment.
             // Entry is recovery-checked; the selector checks real successors with
@@ -286,6 +302,28 @@ public final class LowAltitudePlanner {
                             || FlightHazards.damage(world, cell, result, DamageParameters.NONE, false).raw() > 0) return false;
                 }
         return true;
+    }
+
+    /** Lava is the first surface below the feet block and solid terrain lies within the
+     * rocket-climb headroom above the head. One block column: a planning preference. */
+    static boolean roofedOverLava(World world, int x, int y, int z) {
+        return world.readTerrain(() -> {
+            for (int dy = 0; dy <= LAVA_PROBE_DEPTH; dy++) {
+                String name = world.getBlockStateAt(new Vector3d(x + .5, y - dy + .5, z + .5)).blockName();
+                if (name != null && name.replace("minecraft:", "").equals("lava")) {
+                    int top = (int) Math.ceil(y + HEIGHT + LAVA_HEADROOM);
+                    for (int up = (int) Math.floor(y + HEIGHT); up < top; up++)
+                        if (world.isBoxColliding(x + .4, up + .4, z + .4, x + .6, up + .6, z + .6)) return true;
+                    return false;
+                }
+                if (world.isBoxColliding(x + .4, y - dy + .4, z + .4, x + .6, y - dy + .6, z + .6)) return false;
+            }
+            return false;
+        });
+    }
+
+    static boolean roofedOverLava(World world, Vector3d feet) {
+        return roofedOverLava(world, (int) Math.floor(feet.x), (int) Math.floor(feet.y), (int) Math.floor(feet.z));
     }
 
     private static boolean supported(World world, Vector3d goal) {

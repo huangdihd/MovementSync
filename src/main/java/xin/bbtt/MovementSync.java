@@ -230,6 +230,11 @@ public class MovementSync implements Plugin {
         return flightControls.failure();
     }
 
+    /** Read-only forecast of the admitted episode's remaining controls. */
+    public synchronized java.util.List<xin.bbtt.physics.ElytraFlightController.Decision> remainingFlightControls() {
+        return flightControls.remainingControls(physicsTickVersion);
+    }
+
     /** Read-only physical lease state for movement-thread renewal decisions. */
     public synchronized xin.bbtt.physics.FlightControlAdmission.OwnershipTrace flightControlOwnership() {
         return flightControls.ownershipTrace(physicsTickVersion);

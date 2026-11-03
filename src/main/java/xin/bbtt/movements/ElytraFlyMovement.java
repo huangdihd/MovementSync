@@ -70,6 +70,10 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     boolean completedPlannedReturn() { return completedPlannedReturn; }
     private long returnControlEpoch = Long.MIN_VALUE;
     private boolean returnEpisodeSubmitted;
+    /** The return was started only because the proven forward route ran out, not for fuel. */
+    private boolean exhaustionReturn;
+    /** The latest completed replan since the current route was bound found no corridor. */
+    private boolean forwardDenied;
     private long lastReturnPreviewTick = Long.MIN_VALUE;
     private xin.bbtt.physics.FlightControlAdmission.Failure returnFailure;
     private final xin.bbtt.flight.ReserveMonitor reserveMonitor = new xin.bbtt.flight.ReserveMonitor();
@@ -343,6 +347,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             reserveReturnPath = null;
             completedPlannedReturn = false;
             returnEpisodeSubmitted = false;
+            exhaustionReturn = false;
             lastReturnPreviewTick = Long.MIN_VALUE;
             returnFailure = null;
             unsupportedGoalRejected = false;
@@ -386,10 +391,11 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
         return points;
     }
 
-    /** The partial route's proven end is near and no replan has extended it. */
+    /** The partial route's proven end is near and the planner has answered that it cannot be
+     * extended. A pending or merely unbound replan is still forward progress, not exhaustion. */
     private boolean forwardExhausted(xin.bbtt.world.World world, PhysicsState state) {
         var route = lowRoute;
-        if (route == null || lowPursuitRouteStale) return false;
+        if (route == null || lowPursuitRouteStale || !forwardDenied) return false;
         var points = route.waypoints();
         Vector3d end = points.get(points.size() - 1), goal = target.position();
         Vector3d p = state.position();
@@ -637,6 +643,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             // lava without a replacement, turn back while the reserve still names the site.
             boolean forwardExhausted = knownReturn && startingReturn && !retainedTrigger && freshReserve
                     && forwardExhausted(movementSync.getWorld(), state) && installReturnSite(knownReserve);
+            if (forwardExhausted) exhaustionReturn = true;
             if (knownReturn && reserveReport.status() != xin.bbtt.flight.ReserveMonitor.Status.STALE
                     && reserveReport.status() != xin.bbtt.flight.ReserveMonitor.Status.UNKNOWN)
                 installResourceReturn(knownReserve);
@@ -673,6 +680,9 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                 // rejected episode: an unpowered hold above lava is not an escape.
                 var failure = movementSync.getFlightControlFailure();
                 if (failure != null && failure != returnFailure) {
+                    if (returnEpisodeSubmitted)
+                        MovementSync.getLogger().info("Return episode failed: tick={} reason={} owner={}",
+                                failure.tick(), failure.reason(), failure.responsibleOwner());
                     returnFailure = failure;
                     returnEpisodeSubmitted = false;
                 }
@@ -1596,6 +1606,9 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                         planned.status(), planned.detail(),
                         result == null ? null : result.route().waypoints().size() + (result.route().partial() ? " partial" : ""));
             if (!pursuit) lastPlanningLatencyTicks = flightTicks - lowPlanSubmittedTick;
+            // Only the planner's own answer establishes that no forward corridor exists.
+            if (!pursuit && lowPlan instanceof LowAltitudeFlightPlan.PlanFuture planned
+                    && planned.status() == LowAltitudeFlightPlan.Status.NO_CORRIDOR) forwardDenied = true;
             int resultPredictionTicks = lowPlanPredictionTicks;
             Vector3d resultEndpoint = pursuit
                     ? new Vector3d(pursuitObservation).fma(resultPredictionTicks, target.velocity()) : endpoint;
@@ -1607,13 +1620,16 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             });
             // The body moved while the worker searched: keep a still-forward static result and
             // retry binding as the body enters its corridor, instead of discarding it.
-            heldReplan = !pursuit && !replanAccepted && result != null && result.route().terrainValidated()
+            heldReplan = !pursuit && !replanAccepted && forwardMayReplaceReturn() && result != null
+                    && result.route().terrainValidated()
                     && !result.route().passedEndpoint(state.position()) ? result : null;
             heldReplanUntil = flightTicks + HELD_REPLAN_TICKS;
             if (!pursuit && result != null && !replanAccepted)
-                MovementSync.getLogger().info("Low-altitude replan not bound: tick={} position={} destinationShift={} routeStart={}",
+                MovementSync.getLogger().info("Low-altitude replan not bound: tick={} position={} destinationShift={} routeStart={} returning={} terrainValidated={} contains={} reconciles={} passedEndpoint={}",
                         flightTicks, state.position(), Math.sqrt(result.destination().distanceSquared(resultEndpoint)),
-                        result.route().waypoints().get(0));
+                        result.route().waypoints().get(0), reserveReturnSite != null, result.route().terrainValidated(),
+                        result.route().contains(state.position(), state.position()),
+                        result.route().reconcile(sync.getWorld(), state), result.route().passedEndpoint(state.position()));
         }
         // Resource changes alter the next planning horizon, not observed target drift.
         // Compare each route against the horizon that produced its destination.
@@ -1643,19 +1659,28 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     : pursuit && target instanceof xin.bbtt.physics.EntityFlightTarget entity && !entity.gliding()
                             ? LowAltitudeFlightPlan.pursuit(sync.getWorld(), state, endpoint,
                                     sync.getMovementParameters(), true, planningResources)
-                    : LowAltitudeFlightPlan.submit(sync.getWorld(), planningOrigin(sync, state), endpoint,
+                    : LowAltitudeFlightPlan.submit(sync.getWorld(), planningOrigin(sync, state, planningResources), endpoint,
                             sync.getMovementParameters(), true, planningResources);
         }
     }
 
     /** Search from where the body will be when the worker answers: the last observed latency
-     * under the current controls. An unsafe or grounded extrapolation keeps the live state. */
-    private PhysicsState planningOrigin(MovementSync sync, PhysicsState state) {
+     * under the admitted episode's remaining controls (then its last attitude), powered only
+     * for the confirmed boost. An unsafe or grounded extrapolation keeps the live state. */
+    private PhysicsState planningOrigin(MovementSync sync, PhysicsState state,
+            xin.bbtt.physics.HazardRecovery.Context resources) {
         int lead = Math.min(MAX_PLANNING_LEAD_TICKS, Math.max(0, lastPlanningLatencyTicks));
         var parameters = sync.getMovementParameters();
+        var controls = sync.remainingFlightControls();
+        float yaw = sync.yaw.get(), pitch = sync.pitch.get();
+        long boost = resources.attached() ? resources.guaranteedBoostTicks() : 0;
         PhysicsState predicted = state;
         for (int tick = 0; tick < lead; tick++) {
-            var next = new xin.bbtt.physics.GlidingPhysics(sync.yaw.get(), sync.pitch.get(), false,
+            if (tick < controls.size()) {
+                yaw = controls.get(tick).yaw();
+                pitch = controls.get(tick).pitch();
+            }
+            var next = new xin.bbtt.physics.GlidingPhysics(yaw, pitch, tick < boost,
                     xin.bbtt.physics.PlayerInput.NONE, parameters).step(sync.getWorld(), predicted,
                     xin.bbtt.physics.PlayerPose.HALF_WIDTH, xin.bbtt.physics.PlayerPose.GLIDING.height());
             if (next.onGround() || next.collidedX() || next.collidedZ()
@@ -1672,6 +1697,9 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
      * body and remains within the same endpoint freshness bound used for replanning. */
     private boolean acceptLowRoute(MovementSync sync, PhysicsState state, LowAltitudeFlightPlan.Result result,
             Vector3d resultEndpoint, int resultPredictionTicks, boolean pursuit) {
+        // A proven or fuel-triggered return owns steering until it lands. A return started only
+        // because the forward route ran out yields to a forward route while it has no proven episode.
+        if (!forwardMayReplaceReturn()) return false;
         double freshnessDistanceSquared = pursuit
                 ? PURSUIT_RESULT_FRESHNESS_DISTANCE_SQUARED
                 : FIXED_ROUTE_DESTINATION_DISTANCE_SQUARED;
@@ -1695,12 +1723,30 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             lowRoutePredictionTicks = resultPredictionTicks;
             lowPursuitRouteStale = false;
             lowRouteAcceptedTick = flightTicks;
+            forwardDenied = false;
             // Match deployment's refresh phase; an accepted route starts a new cycle.
             lowPlanTicks = 1;
             if (lowRoute.pursuit()) lowRoute.follow(target, result.destination());
+            if (reserveReturnSite != null) abandonExhaustionReturn(sync, state);
             return true;
         }
         return false;
+    }
+
+    private boolean forwardMayReplaceReturn() {
+        return reserveReturnSite == null || exhaustionReturn && !returnEpisodeSubmitted;
+    }
+
+    /** The forward route was extended before any return episode was proven: resume it. A fuel
+     * shortfall re-installs its own return through the reserve monitor on the next tick. */
+    private void abandonExhaustionReturn(MovementSync sync, PhysicsState state) {
+        MovementSync.getLogger().info("Planned return abandoned: forward route extended at tick={} position={} site={}",
+                flightTicks, state.position(), reserveReturnSite);
+        reserveReturnSite = null;
+        reserveReturnPath = null;
+        exhaustionReturn = false;
+        lastReturnPreviewTick = Long.MIN_VALUE;
+        sync.invalidateForwardFlightEmergency(this);
     }
 
     static int pursuitPredictionTicks(xin.bbtt.physics.HazardRecovery.Context resources) {

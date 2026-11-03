@@ -368,6 +368,15 @@ public final class FlightControlAdmission {
                 admittedAt, liveCursor, remaining, recovering, true);
     }
 
+    /** Controls the admitted episode will still apply from this physics tick; a forecast for
+     * planning, never an execution licence. Empty when no episode is active. */
+    public List<ElytraFlightController.Decision> remainingControls(long physicsTick) {
+        if (active == null) return List.of();
+        int liveCursor = (int) Math.max(0, physicsTick - admittedAt);
+        if (liveCursor >= active.steps().size()) return List.of();
+        return active.steps().subList(liveCursor, active.steps().size()).stream().map(Step::control).toList();
+    }
+
     /** Diagnostic snapshot at the last consumed cursor. */
     public OwnershipTrace ownershipTrace() {
         return ownershipTrace(active == null ? 0 : admittedAt + Math.max(0, cursor));
@@ -663,7 +672,12 @@ public final class FlightControlAdmission {
     private long fallbackRecoveryPhysicsTick = Long.MIN_VALUE;
     private boolean fallbackAttitudePending;
     private float fallbackYaw;
+    private float fallbackPitch = FALLBACK_CLIMB_PITCH;
     private boolean fallbackRequested;
+    private static final float FALLBACK_CLIMB_PITCH = -55f;
+    /** Alternative powered escapes, nearest the held heading first, steepest first. */
+    private static final float[] FALLBACK_ESCAPE_YAW_OFFSETS = {0, 30, -30, 60, -60, 90, -90, 135, -135, 180};
+    private static final float[] FALLBACK_ESCAPE_PITCHES = {-55f, -30f, -15f};
     private boolean fallbackActive;
     private float fallbackPriorYaw;
     private float fallbackPriorPitch;
@@ -751,6 +765,7 @@ public final class FlightControlAdmission {
             fallbackAnchor = position;
             fallbackTicks = 0;
             fallbackYaw = sync.yaw.get();
+            fallbackPitch = FALLBACK_CLIMB_PITCH;
             fallbackRequested = false;
             fallbackAttitudePending = false;
         }
@@ -758,17 +773,42 @@ public final class FlightControlAdmission {
             releaseFallback(sync, "stationary-episode-budget", height);
             return;
         }
-        float yaw = fallbackYaw;
-        float pitch = -55f;
+        float[] attitude = {fallbackYaw, fallbackPitch};
         SweepStatus[] checked = {SweepStatus.BLOCKED, SweepStatus.BLOCKED};
+        boolean rocketReady = !fallbackRequested && !sync.hasAttachedFirework() && sync.fireworkRequestReady()
+                && sync.countHotbarFireworks() > 0;
         sync.getWorld().readTerrain(() -> {
             // Metadata may expire or arrive after this physical snapshot. Both futures
             // must be safe before fallback may steer or request another rocket.
-            checked[0] = fallbackSweep(sync, state, yaw, pitch, false);
+            checked[0] = fallbackSweep(sync, state, attitude[0], attitude[1], false);
             checked[1] = checked[0] == SweepStatus.SAFE
-                    ? fallbackSweep(sync, state, yaw, pitch, true) : checked[0];
+                    ? fallbackSweep(sync, state, attitude[0], attitude[1], true) : checked[0];
+            // A roof or wall over the held climb is not the only way out: while a rocket is
+            // still available, take the first other heading/pitch whose both futures are safe.
+            if (checked[1] != SweepStatus.SAFE && checked[0] != SweepStatus.UNKNOWN && rocketReady) {
+                for (float offset : FALLBACK_ESCAPE_YAW_OFFSETS) {
+                    for (float pitch : FALLBACK_ESCAPE_PITCHES) {
+                        float yaw = fallbackYaw + offset;
+                        if (offset == 0 && pitch == attitude[1]) continue;
+                        if (fallbackSweep(sync, state, yaw, pitch, false) != SweepStatus.SAFE
+                                || fallbackSweep(sync, state, yaw, pitch, true) != SweepStatus.SAFE) continue;
+                        attitude[0] = yaw;
+                        attitude[1] = pitch;
+                        checked[0] = checked[1] = SweepStatus.SAFE;
+                        return true;
+                    }
+                }
+            }
             return checked[0] == SweepStatus.SAFE;
         });
+        if (attitude[0] != fallbackYaw || attitude[1] != fallbackPitch) {
+            MovementSync.getLogger().info("Flight fallback escape: yaw={} pitch={} held={} pos={} height={}",
+                    attitude[0], attitude[1], fallbackYaw, position, height);
+            fallbackYaw = attitude[0];
+            fallbackPitch = attitude[1];
+        }
+        float yaw = fallbackYaw;
+        float pitch = fallbackPitch;
         if (checked[0] == SweepStatus.UNKNOWN) {
             fallbackRecoveryTicks = 0;
             fallbackRecoveryPhysicsTick = Long.MIN_VALUE;
@@ -806,7 +846,7 @@ public final class FlightControlAdmission {
             return;
         }
         sync.setYawToward(fallbackYaw);
-        sync.pitch.set(-55f);
+        sync.pitch.set(fallbackPitch);
         countFallbackAttitudeTick(sync);
     }
 

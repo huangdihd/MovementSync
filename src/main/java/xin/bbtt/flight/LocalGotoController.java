@@ -1926,7 +1926,7 @@ public final class LocalGotoController implements AutoCloseable {
             var state = replay(world, movement, prefix.get(0).expected(), control, false,
                     prefix.size(), goal, true).end();
             var continuation = replay(world, movement, state, control, false, 80, goal, true);
-            if (normalLanding(world, continuation.end(), goal))
+            if (!continuation.steps().isEmpty() && normalLanding(world, continuation.end(), goal))
                 paths.add(executionPath(world, movement, continuation.steps(), false));
             var recovery = new ElytraFlightController.Decision(control.yaw(), -55, false,
                     ElytraFlightController.Phase.CRUISE);
