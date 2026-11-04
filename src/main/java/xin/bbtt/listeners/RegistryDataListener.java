@@ -99,21 +99,30 @@ public class RegistryDataListener extends SessionAdapter {
                 ? dimensionTypes.get(currentDimensionIndex) : null;
     }
 
-    public static int getMinWorldY() {
-        if (currentDimensionIndex >= 0 && currentDimensionIndex < dimensionTypes.size()) {
-            NbtMap data = dimensionTypes.get(currentDimensionIndex);
-            if (data != null && data.containsKey("min_y")) return data.getInt("min_y");
+    /** Height bounds parsed from one dimension entry, reused while that entry is current. */
+    private record Bounds(NbtMap data, int minY, int maxY) {}
+    private static volatile Bounds bounds;
+
+    /** Collision and planning code asks per block; the entry only changes with the registry. */
+    private static Bounds bounds() {
+        NbtMap data = currentDimensionData();
+        Bounds cached = bounds;
+        if (cached != null && cached.data() == data) return cached;
+        int min = -64, max = 319; // fallback for vanilla overworld
+        if (data != null && data.containsKey("min_y")) {
+            min = data.getInt("min_y");
+            if (data.containsKey("height")) max = min + data.getInt("height") - 1;
         }
-        return -64; // fallback for vanilla overworld
+        Bounds fresh = new Bounds(data, min, max);
+        bounds = fresh;
+        return fresh;
+    }
+
+    public static int getMinWorldY() {
+        return bounds().minY();
     }
 
     public static int getMaxWorldY() {
-        if (currentDimensionIndex >= 0 && currentDimensionIndex < dimensionTypes.size()) {
-            NbtMap data = dimensionTypes.get(currentDimensionIndex);
-            if (data != null && data.containsKey("min_y") && data.containsKey("height")) {
-                return data.getInt("min_y") + data.getInt("height") - 1;
-            }
-        }
-        return 319; // fallback for vanilla overworld
+        return bounds().maxY();
     }
 }

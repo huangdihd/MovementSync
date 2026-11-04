@@ -742,6 +742,24 @@ public class World {
         return BlockStateParser.Instance.parseStateId(stateId);
     }
 
+    /** Whether a subclass supplies its own block states rather than deriving them from ids. */
+    private static final ClassValue<Boolean> OWN_STATES = new ClassValue<>() {
+        @Override protected Boolean computeValue(Class<?> type) {
+            try {
+                return type.getMethod("getBlockStateAt", Vector3d.class).getDeclaringClass() != World.class;
+            } catch (NoSuchMethodException e) {
+                return true;
+            }
+        }
+    };
+
+    /** Equal to {@code getBlockStateAt(position).blockName()}, without building the property map:
+     * hazard and planning scans only need the name, and ask for it per cell. */
+    public String getBlockNameAt(Vector3d position) {
+        if (OWN_STATES.get(getClass())) return getBlockStateAt(position).blockName();
+        return BlockStateParser.Instance.blockName(getBlockAt(position));
+    }
+
     public boolean isPassable(Vector3d position) {
         return getBlockStateAt(position).isPassable();
     }

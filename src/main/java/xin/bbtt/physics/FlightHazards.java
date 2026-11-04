@@ -1,7 +1,6 @@
 package xin.bbtt.physics;
 
 import org.joml.Vector3d;
-import xin.bbtt.Block.BlockState;
 import xin.bbtt.world.World;
 
 /** Conservative contact estimates, not a simulation of ignition or damage cooldowns.
@@ -44,26 +43,37 @@ public final class FlightHazards {
                         z <= (int) Math.floor(Math.max(from.z, to.z) + radius + 1.0e-7); z++) {
                     if (!intersects(from, to, x - radius - 1.0e-7, y - height + 1.0e-7, z - radius - 1.0e-7,
                             x + 1 + radius + 1.0e-7, y + 1 + 1.0e-7, z + 1 + radius + 1.0e-7)) continue;
-                    BlockState block = world.getBlockStateAt(new Vector3d(x, y, z));
-                    String name = block.blockName();
-                    if (name == null) continue;
-                    name = name.replace("minecraft:", "");
-                    float damage = lava ? switch (name) {
-                        case "lava", "lava_cauldron" -> 4;
-                        default -> 0;
-                    } : switch (name) {
-                        case "fire", "magma_block" -> 1;
-                        case "soul_fire" -> 2;
-                        case "campfire" -> "false".equals(block.getProperty("lit")) ? 0 : 1;
-                        case "soul_campfire" -> "false".equals(block.getProperty("lit")) ? 0 : 2;
-                        default -> 0;
-                    };
+                    float damage = cellDamage(world, new Vector3d(x, y, z), lava);
                     // Multiple cells of one source are not independent damage events.
                     raw = Math.max(raw, damage);
                 }
             }
         }
         return raw;
+    }
+
+    /** Contact damage of one block cell from lava, or else from fire-like sources. */
+    private static float cellDamage(World world, Vector3d cell, boolean lava) {
+        String name = world.getBlockNameAt(cell);
+        if (name == null) return 0;
+        name = name.replace("minecraft:", "");
+        return lava ? switch (name) {
+            case "lava", "lava_cauldron" -> 4;
+            default -> 0;
+        } : switch (name) {
+            case "fire", "magma_block" -> 1;
+            case "soul_fire" -> 2;
+            // Only lit state needs the property map.
+            case "campfire" -> "false".equals(world.getBlockStateAt(cell).getProperty("lit")) ? 0 : 1;
+            case "soul_campfire" -> "false".equals(world.getBlockStateAt(cell).getProperty("lit")) ? 0 : 2;
+            default -> 0;
+        };
+    }
+
+    /** Whether a body touching this one cell takes lava or fire contact damage. */
+    public static boolean harmfulCell(World world, int x, int y, int z) {
+        Vector3d cell = new Vector3d(x, y, z);
+        return cellDamage(world, cell, true) > 0 || cellDamage(world, cell, false) > 0;
     }
 
     private static boolean intersects(Vector3d from, Vector3d to, double minX, double minY,

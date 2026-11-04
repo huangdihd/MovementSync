@@ -2022,7 +2022,7 @@ public final class LocalGotoController implements AutoCloseable {
             if (!world.chunkLoaded(x >> 4, z >> 4)) return false;
             for (int y = (int) Math.floor(p.y); y >= Math.floor(p.y - 8); y--) {
                 var cell = new Vector3d(x + .5, y, z + .5);
-                String name = world.getBlockStateAt(cell).blockName();
+                String name = world.getBlockNameAt(cell);
                 if (name.equals("lava") || name.equals("minecraft:lava")) return true;
                 if (world.isSolid(cell)) return false;
             }

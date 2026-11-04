@@ -76,6 +76,15 @@ public class BlockStateParser {
         return entry != null && "block".equals(entry.getBoundingBox());
     }
 
+    /** The registry name of a state, without building its property map. */
+    public String blockName(int stateId) {
+        BlockEntry[] lookup = entriesByState;
+        BlockEntry block = stateId >= 0 && stateId < lookup.length
+                ? lookup[stateId] : getBlockByStateId(stateId);
+        if (block == null) throw new UnknownBlockStateException(stateId);
+        return block.getName();
+    }
+
     public BlockState parseStateId(int stateId) {
         BlockEntry[] lookup = entriesByState;
         BlockEntry block = stateId >= 0 && stateId < lookup.length

@@ -446,7 +446,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
         for (int x = (int) Math.floor(goal.x - half + epsilon); x <= (int) Math.floor(goal.x + half - epsilon); x++)
             for (int z = (int) Math.floor(goal.z - half + epsilon); z <= (int) Math.floor(goal.z + half - epsilon); z++)
                 for (int y = (int) Math.floor(goal.y + epsilon); y <= (int) Math.floor(goal.y + height - epsilon); y++) {
-                    String name = world.getBlockStateAt(new Vector3d(x, y, z)).blockName();
+                    String name = world.getBlockNameAt(new Vector3d(x, y, z));
                     if (name != null) name = name.replace("minecraft:", "");
                     if ("cobweb".equals(name) || "sweet_berry_bush".equals(name)
                             || "powder_snow".equals(name) || "lava".equals(name)) return false;
@@ -1285,7 +1285,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     z <= (int) Math.floor(p.z + PlayerPose.HALF_WIDTH); z++) {
                 if (!world.chunkLoaded(x >> 4, z >> 4)) continue;
                 for (int y = (int) Math.floor(p.y); y >= xin.bbtt.world.World.getMinWorldY(); y--) {
-                    String name = world.getBlockStateAt(new Vector3d(x, y, z)).blockName();
+                    String name = world.getBlockNameAt(new Vector3d(x, y, z));
                     if (name == null) continue;
                     if (name.startsWith("minecraft:")) name = name.substring(10);
                     if (name.equals("lava") || name.equals("fire") || name.equals("soul_fire")
@@ -1530,7 +1530,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                         y <= (int) Math.floor(Math.max(from.y, to.y) + PlayerPose.GLIDING.height()); y++) {
                     for (int z = (int) Math.floor(Math.min(from.z, to.z) - PlayerPose.HALF_WIDTH);
                             z <= (int) Math.floor(Math.max(from.z, to.z) + PlayerPose.HALF_WIDTH); z++) {
-                        String block = context.world().getBlockStateAt(new Vector3d(x, y, z)).blockName();
+                        String block = context.world().getBlockNameAt(new Vector3d(x, y, z));
                         if (block.equals("water") || block.equals("minecraft:water")
                                 || block.equals("bubble_column")
                                 || block.equals("minecraft:bubble_column")) return null;

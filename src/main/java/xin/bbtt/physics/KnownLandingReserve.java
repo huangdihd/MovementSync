@@ -31,7 +31,7 @@ public final class KnownLandingReserve {
                 if (!world.chunkLoaded(x >> 4, z >> 4)) continue;
                 for (int y = (int) Math.floor(p.y); y >= World.getMinWorldY(); y--) {
                     var cell = new Vector3d(x + .5, y, z + .5);
-                    String name = world.getBlockStateAt(cell).blockName();
+                    String name = world.getBlockNameAt(cell);
                     if ("lava".equals(name) || "minecraft:lava".equals(name)) {
                         found[0] = true;
                         return true;

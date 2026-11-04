@@ -289,18 +289,12 @@ public final class LowAltitudePlanner {
             for (int z = (int) Math.floor(minZ) >> 4; z <= (int) Math.floor(maxZ) >> 4; z++)
                 if (!world.chunkLoaded(x, z)) return false;
         if (world.isBoxColliding(minX, minY, minZ, maxX, maxY, maxZ)) return false;
-        // Reuse the shared hazard policy. Probe each touched cell with a gliding
-        // body at its centre; this covers the exact body/margin slivers as well.
+        // Reuse the shared hazard policy on each touched cell: a gliding body probed at a cell
+        // centre touches exactly that cell, which also covers the body/margin slivers.
         for (int x = (int) Math.floor(minX); x < Math.ceil(maxX); x++)
             for (int y = (int) Math.floor(minY); y < Math.ceil(maxY); y++)
-                for (int z = (int) Math.floor(minZ); z < Math.ceil(maxZ); z++) {
-                    PhysicsState cell = new PhysicsState(new Vector3d(x + .5, y + .01, z + .5),
-                            new Vector3d(), false, 0, PlayerPose.GLIDING);
-                    PhysicsResult result = new PhysicsResult(cell.position(), cell.velocity(), false, false, false, 0,
-                            PlayerPose.GLIDING);
-                    if (FlightHazards.damage(world, cell, result, DamageParameters.NONE, true).raw() > 0
-                            || FlightHazards.damage(world, cell, result, DamageParameters.NONE, false).raw() > 0) return false;
-                }
+                for (int z = (int) Math.floor(minZ); z < Math.ceil(maxZ); z++)
+                    if (FlightHazards.harmfulCell(world, x, y, z)) return false;
         return true;
     }
 
@@ -309,7 +303,7 @@ public final class LowAltitudePlanner {
     static boolean roofedOverLava(World world, int x, int y, int z) {
         return world.readTerrain(() -> {
             for (int dy = 0; dy <= LAVA_PROBE_DEPTH; dy++) {
-                String name = world.getBlockStateAt(new Vector3d(x + .5, y - dy + .5, z + .5)).blockName();
+                String name = world.getBlockNameAt(new Vector3d(x + .5, y - dy + .5, z + .5));
                 if (name != null && name.replace("minecraft:", "").equals("lava")) {
                     int top = (int) Math.ceil(y + HEIGHT + LAVA_HEADROOM);
                     for (int up = (int) Math.floor(y + HEIGHT); up < top; up++)
