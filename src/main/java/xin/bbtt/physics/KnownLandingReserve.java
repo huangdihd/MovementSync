@@ -85,7 +85,10 @@ public final class KnownLandingReserve {
      * return site for this launch even when it is too small for a broad glide landing area: the
      * body is on it now. Null when the launch support is not such an observed stop.
      * {@code route} is the planned corridor the launch will fly; when every fixed-heading
-     * excursion is blocked (a cave turns within the excursion), the excursion follows it instead.
+     * excursion is blocked (a cave turns within the excursion), the excursion follows it instead:
+     * first by advancing waypoint to waypoint, then by aiming a fixed distance ahead along the
+     * corridor, which starts a turn before the bend instead of carrying momentum into its wall.
+     * Any one safe excursion admits; the flight itself still proves every step it takes.
      */
     public static LaunchResult launchAssessment(World world, PhysicsState state, MovementParameters parameters,
             HazardRecovery.Context resources, float yaw, float pitch, java.util.List<Vector3d> sites,
@@ -102,26 +105,55 @@ public final class KnownLandingReserve {
         for (float excursionPitch : new float[] {pitch, -10, -30}) {
             attempts.add(excursionPitch);
             last = launchExcursion(world, state, parameters, resources, yaw, excursionPitch, sites, standing,
-                    null, attempts);
+                    null, 0, attempts);
             if (last.reason() != LaunchReason.BLOCKED_EXCURSION) return last;
         }
         if (route != null && route.size() > 1) {
-            attempts.add(Float.NaN); // Recorded as the route-following attempt.
-            last = launchExcursion(world, state, parameters, resources, yaw, pitch, sites, standing,
-                    route, attempts);
+            for (double lookahead : ROUTE_LOOKAHEADS) {
+                attempts.add(Float.NaN); // Recorded as a route-following attempt.
+                last = launchExcursion(world, state, parameters, resources, yaw, pitch, sites, standing,
+                        route, lookahead, attempts);
+                if (last.reason() != LaunchReason.BLOCKED_EXCURSION) return last;
+            }
         }
         return last;
     }
 
+    /** 0 advances waypoint to waypoint; positive values aim that many blocks ahead along the route. */
+    private static final double[] ROUTE_LOOKAHEADS = {0, 4, 6};
+
+    /** The route point {@code ahead} horizontal blocks past the body's projection onto the polyline. */
+    static Vector3d pointAhead(java.util.List<Vector3d> route, Vector3d p, double ahead) {
+        int segment = 0;
+        double along = 0, nearest = Double.MAX_VALUE;
+        for (int i = 0; i + 1 < route.size(); i++) {
+            Vector3d a = route.get(i), b = route.get(i + 1);
+            double ux = b.x - a.x, uz = b.z - a.z, length2 = ux * ux + uz * uz;
+            double t = length2 == 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * ux + (p.z - a.z) * uz) / length2));
+            double distance = Math.hypot(a.x + ux * t - p.x, a.z + uz * t - p.z);
+            if (distance < nearest) { nearest = distance; segment = i; along = t; }
+        }
+        double left = ahead;
+        for (int i = segment; i + 1 < route.size(); i++) {
+            Vector3d a = route.get(i), b = route.get(i + 1);
+            double length = Math.hypot(b.x - a.x, b.z - a.z), from = i == segment ? along * length : 0;
+            if (length - from >= left) return new Vector3d(a).lerp(b, (from + left) / length);
+            left -= length - from;
+        }
+        return new Vector3d(route.get(route.size() - 1));
+    }
+
     private static LaunchResult launchExcursion(World world, PhysicsState state, MovementParameters parameters,
             HazardRecovery.Context resources, float yaw, float pitch, java.util.List<Vector3d> sites,
-            Vector3d standing, java.util.List<Vector3d> route, java.util.List<Float> attempts) {
+            Vector3d standing, java.util.List<Vector3d> route, double lookahead, java.util.List<Float> attempts) {
         int[] flights = resources.rocketFlightDurations();
         var schedule = FireworkSchedule.confirmed(flights, flights.length, resources.cooldownTicks(),
                 resources.guaranteedBoostTicks(), 0);
         // Account for deployment and the first outward reuse window, then retain a return
         // estimate plus an unused safety rocket. A supported origin is not free launch.
         int waypoint = 1;
+        Vector3d origin = new Vector3d(state.position());
+        var flown = new ArrayList<Vector3d>();
         for (int tick = 0; tick < 40; tick++) {
             var resource = schedule.nextTick();
             if (route != null) {
@@ -129,7 +161,7 @@ public final class KnownLandingReserve {
                 Vector3d p = state.position();
                 while (waypoint < route.size() - 1
                         && Math.hypot(route.get(waypoint).x - p.x, route.get(waypoint).z - p.z) < 3) waypoint++;
-                Vector3d aim = route.get(waypoint);
+                Vector3d aim = lookahead > 0 ? pointAhead(route, p, lookahead) : route.get(waypoint);
                 double dx = aim.x - p.x, dy = aim.y - p.y, dz = aim.z - p.z;
                 if (Math.hypot(dx, dz) > 1.0e-6) yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
                 pitch = (float) Math.max(-40, Math.min(20, -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)))));
@@ -145,12 +177,17 @@ public final class KnownLandingReserve {
                         checkpoint.consumed(), checkpoint.cooldownTicks(), checkpoint.boostTicks(), null);
             }
             state = FlightSafety.nextState(next);
+            flown.add(new Vector3d(state.position()));
         }
         var checkpoint = schedule.checkpoint();
         int[] remaining = java.util.Arrays.copyOfRange(flights, checkpoint.consumed(), flights.length);
         var reserve = new HazardRecovery.Context(remaining, checkpoint.cooldownTicks(),
                 checkpoint.boostTicks() > 0, resources.memory(), checkpoint.boostTicks());
         var result = assess(world, state, parameters, reserve, sites, 10, 1, standing);
+        if (result.status() != Status.VALID && result.status() != Status.INVALID_RESOURCES) {
+            var back = excursionReturn(world, state, reserve, origin, flown, standing, 10, 1);
+            if (back != null) result = back;
+        }
         return new LaunchResult(launchReason(result), attempts, 40, checkpoint.consumed(),
                 checkpoint.cooldownTicks(), checkpoint.boostTicks(), result);
     }
@@ -295,6 +332,41 @@ public final class KnownLandingReserve {
                 resources.guaranteedBoostTicks(), confirmationDelayTicks, distance, top - state.position().y, away);
         if (count < 0) return null;
         return new Result(Status.VALID, path.get(path.size() - 1), count, safetyMarginRockets,
+                flights.length - count - safetyMarginRockets, true, true, path);
+    }
+
+    /** The excursion was just simulated clear, as a flown trail is: when no direct corridor reaches
+     * a site, the body can retrace it to the support it launched from (the observed ledge, or the
+     * landing site under the launch). Like {@link #trailReturn}, turn feasibility is not asserted. */
+    private static Result excursionReturn(World world, PhysicsState state, HazardRecovery.Context resources,
+            Vector3d origin, java.util.List<Vector3d> flown, Vector3d standing,
+            int confirmationDelayTicks, int safetyMarginRockets) {
+        Vector3d anchor = standing != null && standing.isFinite() && standingSupport(world, standing)
+                ? new Vector3d(standing) : null;
+        if (anchor == null) {
+            Vector3d site = VanillaGlideMode.landingSite(world, origin.x, origin.z, origin.y);
+            if (site != null && origin.y - site.y <= 2) anchor = site;
+        }
+        if (anchor == null || flown.isEmpty()) return null;
+        var path = new ArrayList<Vector3d>();
+        for (int i = flown.size() - 1; i >= 0; i--) path.add(new Vector3d(flown.get(i)));
+        path.add(new Vector3d(origin));
+        path.add(anchor);
+        double distance = 0, top = state.position().y;
+        Vector3d previous = state.position();
+        for (Vector3d point : path) {
+            distance += Math.hypot(point.x - previous.x, point.z - previous.z);
+            top = Math.max(top, point.y);
+            previous = point;
+        }
+        if (distance > MAX_DISTANCE || !corridor(world, origin, anchor)) return null;
+        // The first leg back reverses the excursion's own heading.
+        double away = Math.hypot(state.velocity().x, state.velocity().z);
+        int[] flights = resources.rocketFlightDurations();
+        int count = FireworkSchedule.reserveRockets(flights, resources.cooldownTicks(),
+                resources.guaranteedBoostTicks(), confirmationDelayTicks, distance, top - state.position().y, away);
+        if (count < 0) return null;
+        return new Result(Status.VALID, anchor, count, safetyMarginRockets,
                 flights.length - count - safetyMarginRockets, true, true, path);
     }
 

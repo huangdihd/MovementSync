@@ -120,6 +120,48 @@ final class LaunchRejectionDiagnosticTest {
         assertTrue(Float.isNaN(routed.attemptedPitches().get(3)), "the route-following attempt is recorded");
     }
 
+    @Test void excursionRetracedToTheLaunchLedgeIsAReturnWhenNoDirectCorridorIs() {
+        // The cave hall above, with a pillar between the excursion's end and the launch ledge.
+        // The route passes north of it; the straight way back cuts through it.
+        var cave = new World() {
+            @Override public boolean chunkLoaded(int x, int z) { return true; }
+            @Override public BlockState getBlockStateAt(Vector3d p) {
+                boolean pillar = p.x >= 20 && p.x < 26 && p.z < 8;
+                return pillar || p.y < 78 || p.y >= 90 || p.z >= 30 || p.z < -3 || p.x < -3 ? STONE : AIR;
+            }
+        };
+        var launch = new PhysicsState(new Vector3d(.5, 81.5, .5), new Vector3d(), false);
+        int[] rockets = new int[16];
+        java.util.Arrays.fill(rockets, 1);
+        var resources = new HazardRecovery.Context(rockets, 0, false, null, 0);
+        var standing = new Vector3d(.5, 78, .5);
+        var route = List.of(new Vector3d(.5, 81.5, .5), new Vector3d(10, 82, 10), new Vector3d(150, 82, 12));
+
+        var routed = KnownLandingReserve.launchAssessment(cave, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(), standing, route);
+        assertEquals(KnownLandingReserve.LaunchReason.ADMITTED, routed.reason());
+        assertEquals(standing, routed.reserve().returnSite());
+        var back = routed.reserve().returnPath();
+        assertNotNull(back, "the return retraces the excursion rather than a direct corridor");
+        assertEquals(standing, back.get(back.size() - 1));
+        assertTrue(back.get(0).x > 26, "the retrace starts where the excursion ended, past the pillar");
+
+        // Launched in the air, 3.5 blocks above the floor, with no observed stop: nothing to retrace to.
+        var unsupported = KnownLandingReserve.launchAssessment(cave, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(), null, route);
+        assertNotEquals(KnownLandingReserve.LaunchReason.ADMITTED, unsupported.reason(),
+                "without support to retrace to, the excursion is no return");
+    }
+
+    @Test void routeLookaheadTurnsOntoTheNextSegmentBeforeTheBend() {
+        var route = List.of(new Vector3d(0, 80, 0), new Vector3d(10, 80, 0), new Vector3d(10, 80, 10));
+        var aim = KnownLandingReserve.pointAhead(route, new Vector3d(8, 80, .4), 4);
+        assertEquals(10, aim.x, 1e-9);
+        assertEquals(2, aim.z, 1e-9, "two blocks to the bend, then two along the next segment");
+        var end = KnownLandingReserve.pointAhead(route, new Vector3d(10, 80, 9), 4);
+        assertEquals(new Vector3d(10, 80, 10), end, "the lookahead stops at the route's end");
+    }
+
     @Test void onlyProvenEstimateWithInsufficientSurplusIsInventoryMargin() {
         for (var status : List.of(KnownLandingReserve.Status.UNPROVEN,
                 KnownLandingReserve.Status.BLOCKED_OR_UNKNOWN)) {
