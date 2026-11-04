@@ -134,6 +134,12 @@ public class updateMotionTask implements Runnable {
                 }
             }
         }
+        // A movement the tick decided to start is added only now, outside the tick monitor.
+        try {
+            MovementSync.INSTANCE.startMovementsAfterTick();
+        } catch (RuntimeException error) {
+            MovementSync.getLogger().error("Deferred movement start failed", error);
+        }
         // Lock order is navigation lock, then MovementSync: movement threads hold the navigation
         // lock while they start a glide, so goto recovery must not run under the tick monitor.
         try {

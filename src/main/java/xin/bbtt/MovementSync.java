@@ -833,7 +833,26 @@ public class MovementSync implements Plugin {
     }
 
     public void applyPersistentGazeIfIdle() {
-        applyPersistentGaze(movementController.getCurrentMovement() != null);
+        applyPersistentGaze(movementController.hasCurrentMovement());
+    }
+
+    private final java.util.Queue<xin.bbtt.movement.Movement> movementsAfterTick =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    /**
+     * Adds a movement now, or, from inside the physics tick (which holds this monitor), once the
+     * tick has released it: adding takes the movement controller's lock, which is ordered before
+     * this monitor.
+     */
+    public void addMovementOutsideTick(xin.bbtt.movement.Movement movement) {
+        if (Thread.holdsLock(this)) movementsAfterTick.add(movement);
+        else movementController.addMovement(movement);
+    }
+
+    /** Called by the physics tick after it has released this monitor. */
+    public void startMovementsAfterTick() {
+        xin.bbtt.movement.Movement movement;
+        while ((movement = movementsAfterTick.poll()) != null) movementController.addMovement(movement);
     }
 
     void applyPersistentGaze(boolean orientationBusy) {

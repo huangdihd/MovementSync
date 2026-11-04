@@ -48,7 +48,7 @@ public final class ReconnectAirRecovery {
             if (sync.startGliding()) MovementSync.getLogger().info("Reconnect aerial rescue: requested glide at {}", p);
         }
         if (!sync.isGliding()) return;
-        if (recoveringNavigation || sync.getMovementController().getCurrentMovement() != null) {
+        if (recoveringNavigation || sync.getMovementController().hasCurrentMovement()) {
             pending = false;
             return;
         }
@@ -56,7 +56,7 @@ public final class ReconnectAirRecovery {
             Vector3d target = new ElytraFlightController().selectForcedLandingTarget(sync.getWorld(),
                     new PhysicsState(p, sync.velocity.get(), false, sync.fallDistance.get()),
                     sync.countHotbarFireworks(), sync.hasAttachedFirework());
-            sync.getMovementController().addMovement(new ElytraFlyMovement(target));
+            sync.addMovementOutsideTick(new ElytraFlyMovement(target));
             MovementSync.getLogger().info("Reconnect aerial rescue: no task; landing at {}", target);
             pending = false;
         } catch (IllegalStateException error) {

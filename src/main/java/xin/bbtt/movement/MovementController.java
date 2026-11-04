@@ -19,7 +19,8 @@ public class MovementController {
     private final Object stateLock = new Object();
 
     private ScheduledFuture<?> currentTaskFuture = null;
-    private Movement currentMovement = null;
+    // Written under stateLock; volatile so hasCurrentMovement can read it without that lock.
+    private volatile Movement currentMovement = null;
     private long currentActivationId = 0L;
     private long nextActivationId = 0L;
 
@@ -87,6 +88,15 @@ public class MovementController {
         synchronized (stateLock) {
             return currentMovement;
         }
+    }
+
+    /**
+     * Whether a movement is installed, without taking stateLock. Lock order is stateLock, then
+     * MovementSync (stopping a movement revokes its flight controls), so the physics tick, which
+     * holds MovementSync, must use this rather than getCurrentMovement.
+     */
+    public boolean hasCurrentMovement() {
+        return currentMovement != null;
     }
 
     public java.util.List<Movement> getMovements() {
