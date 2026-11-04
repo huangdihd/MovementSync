@@ -72,6 +72,10 @@ public final class GlidingPhysics implements PhysicsStepper {
             return new PhysicsResult(fluid.position(), motion, fluid.collidedX(), fluid.collidedZ(),
                     fluid.onGround(), fluid.fallDistance(), state.pose().afterTravel(world, fluid.position(), true, false, input.sneak()));
         }
+        // LivingEntity.travelGliding: a gliding body in a ladder or scaffolding travels this tick
+        // in mid-air, and the glide stops (see EnvironmentalPhysics.climbingWhileGliding).
+        if (EnvironmentalPhysics.climbingWhileGliding(world, state.position()))
+            return new WalkingPhysics(input, yaw, false, parameters).step(world, state, halfWidth, height);
         Vector3d position = state.position();
         Vector3d velocity = state.velocity();
         // LivingEntity.tickMovement snaps player motion before travel.

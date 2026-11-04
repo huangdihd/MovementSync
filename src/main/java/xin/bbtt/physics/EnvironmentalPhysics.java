@@ -21,6 +21,9 @@ import java.util.Set;
 public final class EnvironmentalPhysics {
     private static final int[][] HORIZONTAL = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
     private static final Set<String> CLIMBABLE = values(resource("data/minecraft/tags/block/climbable.json"), "values");
+    // Vanilla 1.21.11 #can_glide_through, with its #cave_vines reference expanded.
+    private static final Set<String> CAN_GLIDE_THROUGH =
+            values(resource("data/minecraft/tags/block/can_glide_through.json"), "values");
     // Generated from Blocks settings; collision bounds alone cannot recover these overrides.
     private static final JsonObject BLOCK_PROPERTIES = resource("environment_block_properties.json");
     private static final Set<String> FORCE_SOLID = values(BLOCK_PROPERTIES, "force_solid");
@@ -32,6 +35,22 @@ public final class EnvironmentalPhysics {
 
     public record Environment(double waterHeight, double lavaHeight, Vector3d waterPush,
                               Vector3d lavaPush, boolean climbing, boolean scaffolding) {}
+
+    /**
+     * LivingEntity.isClimbing for a gliding body: the feet block is climbable but not one a glide
+     * passes through (a ladder or scaffolding, not vines), or an open trapdoor over a matching
+     * ladder. travelGliding then moves the tick in mid-air and stops the glide.
+     */
+    public static boolean climbingWhileGliding(World world, Vector3d position) {
+        int feetX = floor(position.x), feetY = floor(position.y), feetZ = floor(position.z);
+        BlockState feet = block(world, feetX, feetY, feetZ);
+        String feetName = name(feet);
+        if (CAN_GLIDE_THROUGH.contains(feetName)) return false;
+        if (CLIMBABLE.contains(feetName)) return true;
+        if (!feetName.endsWith("_trapdoor") || !"true".equals(feet.getProperty("open"))) return false;
+        BlockState below = block(world, feetX, feetY - 1, feetZ);
+        return name(below).equals("ladder") && Objects.equals(feet.getProperty("facing"), below.getProperty("facing"));
+    }
 
     public static Environment sample(World world, Vector3d position, double halfWidth, double height) {
         int feetX = floor(position.x), feetY = floor(position.y), feetZ = floor(position.z);

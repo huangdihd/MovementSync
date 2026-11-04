@@ -298,6 +298,12 @@ public class updateMotionTask implements Runnable {
         Vector3d velocity = new Vector3d(initialVelocity);
         // PlayerEntity.tick updates pose after travel: deployment still uses the standing box.
         BodyDimensions dimensions = deploying ? new BodyDimensions(PLAYER_HALF_WIDTH, (double) 1.8f) : getBodyDimensions();
+        // ClientPlayerEntity.tickMovement pushes the body out of blocks before LivingEntity travel.
+        // Applied to glides only: Grim widens its tolerance for the push rather than requiring it,
+        // and walking keeps its established handling of partial blocks such as doors in its column.
+        if (MovementSync.INSTANCE.isGliding())
+            velocity = xin.bbtt.physics.PushOutOfBlocks.apply(MovementSync.INSTANCE.getWorld(), position, velocity,
+                    dimensions.halfWidth(), dimensions.height());
         boolean gliding = MovementSync.INSTANCE.isGliding();
         if (jumpCooldown > 0) jumpCooldown--;
         if (!input.jump()) jumpCooldown = 0;
@@ -305,6 +311,9 @@ public class updateMotionTask implements Runnable {
         if (!gliding && input.jump() && jumpAllowed && MovementSync.INSTANCE.onGround.get()) {
             jumpCooldown = 10;
         }
+        // LivingEntity.travelGliding: a ladder or scaffolding at the feet stops the glide on the client too.
+        boolean glideClimb = gliding
+                && xin.bbtt.physics.EnvironmentalPhysics.climbingWhileGliding(MovementSync.INSTANCE.getWorld(), position);
         PhysicsStepper physics = gliding
                 ? new GlidingPhysics(tickYaw, tickPitch,
                         MovementSync.INSTANCE.hasAttachedFirework(), input, parameters)
@@ -328,6 +337,7 @@ public class updateMotionTask implements Runnable {
             // (chl.fT, source lines 3215-3239) gates flag clearance on !level.isClientSide.
             // LocalPlayer's post-travel onGround check clears abilities.flying, NOT glide.
             // Keep flight travel until shared_flags metadata clears the gliding bit.
+            if (glideClimb) MovementSync.INSTANCE.setGliding(false);
         } else {
             // Identity CAS preserves even a concurrent same-valued write by a legacy action.
             // If another writer wins, its complete velocity takes priority over this tick's drag.
