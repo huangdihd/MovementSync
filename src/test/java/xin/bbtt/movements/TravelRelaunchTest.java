@@ -31,6 +31,9 @@ final class TravelRelaunchTest {
     }
 
     private final List<ElytraFlyMovement> flights = new java.util.ArrayList<>();
+    private final List<Movement> walks = new java.util.ArrayList<>();
+    /** The walking route route selection sees; empty unless a test gives the request one. */
+    private List<PathStep> walkingRoute = List.of();
     private Sync sync;
     private TravelMovement travel;
 
@@ -51,10 +54,18 @@ final class TravelRelaunchTest {
         Vector3i goal = new Vector3i(400, 64, 0);
         long generation = sync.beginStaticNavigationRequest(goal);
         travel = new TravelMovement(goal, generation, true, new TravelMovement.Legs() {
-            @Override public List<PathStep> plan(Vector3i destination) { return List.of(); }
+            @Override public List<PathStep> plan(Vector3i destination) { return walkingRoute; }
             @Override public double flightCost(Vector3i destination) { return 100; }
             @Override public Movement walk(List<PathStep> path, Vector3i destination, boolean intermediate) {
-                throw new AssertionError("a relaunch must not start walking");
+                if (walkingRoute.isEmpty()) throw new AssertionError("a relaunch must not start walking");
+                Movement walk = new Movement() {
+                    @Override public void init() {}
+                    @Override public void onTick() {}
+                    @Override public long getTime() { return -1; }
+                    @Override public void onStop() {}
+                };
+                walks.add(walk);
+                return walk;
             }
             @Override public Movement flight() {
                 var flight = new ElytraFlyMovement(new Vector3d(400.5, 64, .5), generation);
@@ -118,6 +129,22 @@ final class TravelRelaunchTest {
         assertTrue(travel.isFinished());
         assertEquals(1, sync.aborts);
         assertEquals("flight leg failed before destination arrival", sync.reason);
+    }
+
+    @Test void takeoffWithoutProgressWalksTheCompleteWalkingRouteInstead() {
+        // A complete walking route that loses to flight on cost (400 blocks against 100).
+        walkingRoute = List.of(new PathStep(new xin.bbtt.pathfinding.Node(0, 64, 0),
+                        xin.bbtt.pathfinding.BuiltinMovementType.WALK),
+                new PathStep(new xin.bbtt.pathfinding.Node(400, 64, 0),
+                        xin.bbtt.pathfinding.BuiltinMovementType.WALK));
+        start(true);
+        landAt(1.5);
+
+        assertFalse(travel.isFinished(), "flight only won on cost; the walking route still reaches the goal");
+        assertEquals(0, sync.aborts);
+        travel.onTick();
+        assertEquals(1, walks.size(), "the request walks once the body is down");
+        assertEquals(1, flights.size(), "no relaunch from where the takeoff failed");
     }
 
     @Test void landingWithoutFireworksStillAborts() {

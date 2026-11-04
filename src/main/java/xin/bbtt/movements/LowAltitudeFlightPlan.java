@@ -87,6 +87,14 @@ final class LowAltitudeFlightPlan {
         return submit(world, state, destination, parameters, false, false, false, context, yaw, false);
     }
 
+    /** A relocated static travel launch, on the heading its search proved: like {@link #travel},
+     * it prepares launch controls when it can, so the rocket does not wait on the first airborne
+     * solve while a ground deployment has only a few ticks of glide above the floor. */
+    static PlanFuture travelHeading(World world, PhysicsState state, Vector3d destination,
+            MovementParameters parameters, HazardRecovery.Context context, float yaw) {
+        return submit(world, state, destination, parameters, false, false, false, context, yaw, false, true);
+    }
+
     /** Static travel prepares launch controls when it can, but may still deploy without them. */
     static PlanFuture travel(World world, PhysicsState state, Vector3d destination,
             MovementParameters parameters, boolean gliding, HazardRecovery.Context context) {

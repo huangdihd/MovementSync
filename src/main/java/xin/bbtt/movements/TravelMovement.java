@@ -66,6 +66,8 @@ public final class TravelMovement extends Movement {
     /** Where flight was last attempted or rejected; a stalled walk retries only from elsewhere. */
     private Vector3d lastLaunchAttempt;
     private double lastWalkingCost = Double.POSITIVE_INFINITY;
+    /** Route selection found a walking route all the way to the goal; flight only won on cost. */
+    private boolean completeWalkingRoute;
     private DStarLite.PathResult initialWalkingRoute;
     private Stage stage = Stage.PREPARE;
     private volatile Movement child;
@@ -252,6 +254,7 @@ public final class TravelMovement extends Movement {
             rejectLowFlight(reason);
         }
         fly = Double.isFinite(flightCost) && flightCost < walkingCost;
+        completeWalkingRoute = Double.isFinite(walkingCost);
         routeSelected = true;
         MovementSync.getLogger().info("Travel: route costs walking={}, flight={}; selected={}",
                 walkingCost, flightCost, fly ? "flight" : "walking");
@@ -342,7 +345,7 @@ public final class TravelMovement extends Movement {
                     && flight.completion() == ElytraFlyMovement.Completion.FAILED
                     && !(movementSync.onGround.get() && Math.hypot(movementSync.position.get().x - (goal.x + .5),
                             movementSync.position.get().z - (goal.z + .5)) <= TAKEOFF_SEARCH_RADIUS)) {
-                if (!relaunchAfterShortLanding(movementSync, false))
+                if (!relaunchAfterShortLanding(movementSync, false) && !walkAfterFailedLeg(movementSync))
                     abortTravel(movementSync, "flight leg failed before destination arrival");
                 return;
             }
@@ -522,7 +525,7 @@ public final class TravelMovement extends Movement {
         if (!legs.hasFlightBudget()) return rejectLowFlight("insufficient flight equipment budget");
         if (lowPlan == null) {
             if (relocatedYaw != null) {
-                lowPlan = LowAltitudeFlightPlan.submitHeading(sync.getWorld(),
+                lowPlan = LowAltitudeFlightPlan.travelHeading(sync.getWorld(),
                         new xin.bbtt.physics.PhysicsState(sync.position.get(), sync.velocity.get(), sync.onGround.get(), sync.fallDistance.get()),
                         new Vector3d(goal.x + .5, goal.y, goal.z + .5), sync.getMovementParameters(),
                         new xin.bbtt.physics.HazardRecovery.Context(sync.inventoryManager.getHotbarFireworkFlightDurations(),
@@ -704,6 +707,21 @@ public final class TravelMovement extends Movement {
                 Math.round(Math.hypot(gx - start.x, gz - start.z) - Math.hypot(gx - now.x, gz - now.z)),
                 relaunches + 1, MAX_RELAUNCHES);
         restartFlightPreparation(sync);
+        return true;
+    }
+
+    /**
+     * A leg that came down on the ground without progress (a takeoff that never got the rocket
+     * lit, say) has not made the goal unreachable when route selection also found a complete
+     * walking route: flight only won the cost comparison. Walk, as the comparison's runner-up.
+     */
+    private boolean walkAfterFailedLeg(MovementSync sync) {
+        if (!routeCostMode || !completeWalkingRoute || !sync.onGround.get()) return false;
+        MovementSync.getLogger().info("Travel: flight leg made no progress at {}; walking the complete walking route instead",
+                sync.position.get());
+        lastLaunchAttempt = new Vector3d(sync.position.get());
+        fly = false;
+        stage = Stage.LAND;
         return true;
     }
 
