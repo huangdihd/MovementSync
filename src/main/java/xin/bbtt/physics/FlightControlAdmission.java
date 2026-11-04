@@ -496,6 +496,8 @@ public final class FlightControlAdmission {
         fallbackAttitudePending = false;
         fallbackRequested = false;
         fallbackActive = false;
+        provenSinceFallback = 0;
+        provenPending = false;
         if (failure != null && failure.responsibleOwner().equals("physics hazard owner")) failure = null;
     }
 
@@ -509,7 +511,10 @@ public final class FlightControlAdmission {
             if (fallbackActive) return;
         }
         try { consumeOwned(sync); }
-        finally { if (!appliedThisTick) hardFallback(sync); }
+        finally {
+            if (!appliedThisTick) hardFallback(sync);
+            provenPending = appliedThisTick && !fallbackActive;
+        }
     }
 
     private boolean appliedThisTick;
@@ -679,6 +684,15 @@ public final class FlightControlAdmission {
     private static final float[] FALLBACK_ESCAPE_YAW_OFFSETS = {0, 30, -30, 60, -60, 90, -90, 135, -135, 180};
     private static final float[] FALLBACK_ESCAPE_PITCHES = {-55f, -30f, -15f};
     private boolean fallbackActive;
+    /**
+     * Admitted, revalidated navigation control flown on consecutive committed ticks since the
+     * last fallback tick. Proven flight resumed for this long ends the fallback episode, so a
+     * later hazard on the same long flight gets a fresh budget. Positions alone never do: a
+     * correction point is not proven progress.
+     */
+    private int provenSinceFallback;
+    private boolean provenPending;
+    private static final int FALLBACK_RENEWAL_TICKS = 40;
     private float fallbackPriorYaw;
     private float fallbackPriorPitch;
 
@@ -856,9 +870,23 @@ public final class FlightControlAdmission {
 
     /** Count only an attitude that actually reached a committed physics result. */
     public void completePhysicsStep() {
-        if (!fallbackAttitudePending) return;
-        fallbackAttitudePending = false;
-        fallbackTicks++;
+        boolean proven = provenPending;
+        provenPending = false;
+        if (fallbackAttitudePending) {
+            fallbackAttitudePending = false;
+            fallbackTicks++;
+            provenSinceFallback = 0;
+            return;
+        }
+        provenSinceFallback = proven ? provenSinceFallback + 1 : 0;
+        if (fallbackAnchor != null && !fallbackActive && provenSinceFallback >= FALLBACK_RENEWAL_TICKS) {
+            MovementSync.getLogger().info("Flight fallback budget renewed: {} proven ticks after {} fallback ticks",
+                    provenSinceFallback, fallbackTicks);
+            fallbackAnchor = null;
+            fallbackTicks = 0;
+            fallbackRequested = false;
+            provenSinceFallback = 0;
+        }
     }
 
     /** Only a nearby known hazardous surface (or the void boundary) is an emergency.
