@@ -866,6 +866,9 @@ public class PathMovement extends Movement {
         }
     }
 
+    /** The last search found no continuation; the leg is holding position until one appears. */
+    boolean waitingForRoute() { return waitingForRoute; }
+
     private void failUnsafeRoute() {
         completion = Completion.FAILED;
         failureReason = FailureReason.UNSAFE_ROUTE;

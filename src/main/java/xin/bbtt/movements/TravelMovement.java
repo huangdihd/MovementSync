@@ -57,6 +57,14 @@ public final class TravelMovement extends Movement {
     private boolean routeSelected;
     private boolean flightRetryBlocked;
     private Vector3d flightStartPosition;
+    /** A flight that landed short on safe support may start fresh legs from there, a bounded number of times. */
+    private static final int MAX_RELAUNCHES = 3;
+    private static final double RELAUNCH_MIN_PROGRESS = 16;
+    private int relaunches;
+    private boolean relaunchSettling;
+    private int relaunchSettleTicks;
+    /** Where flight was last attempted or rejected; a stalled walk retries only from elsewhere. */
+    private Vector3d lastLaunchAttempt;
     private double lastWalkingCost = Double.POSITIVE_INFINITY;
     private DStarLite.PathResult initialWalkingRoute;
     private Stage stage = Stage.PREPARE;
@@ -92,6 +100,7 @@ public final class TravelMovement extends Movement {
 
     private boolean rejectLowFlight(String reason) {
         lowFlightFailure = reason;
+        lastLaunchAttempt = new Vector3d(MovementSync.INSTANCE.position.get());
         MovementSync.INSTANCE.runIfNavigationRequestCurrent(generation, () ->
                 MovementSync.getLogger().info("Travel: under-roof flight preparation failed: {}; falling back to walking", reason));
         return false;
@@ -296,6 +305,12 @@ public final class TravelMovement extends Movement {
         Movement currentChild = child;
         if (currentChild != null) {
             releasePlanningInput(movementSync);
+            if (currentChild instanceof PathMovement walk && stage == Stage.WALK && walk.waitingForRoute()
+                    && relaunchFromStalledWalk(movementSync)) {
+                child = null;
+                currentChild.onStop();
+                return;
+            }
             currentChild.onTick();
             if (!currentChild.isFinished()) return;
             child = null;
@@ -306,6 +321,8 @@ public final class TravelMovement extends Movement {
             if (currentChild instanceof ElytraFlyMovement flight && flight.completedPlannedReturn()) {
                 // A safe return still failed the requested flight; retain an explicit outcome
                 // before aborting, since the normal landed-flight fallback is bypassed.
+                // Landing on the known site is a pause, not proof the goal is unreachable.
+                if (relaunchAfterShortLanding(movementSync, true)) return;
                 lowFlightFailure = "planned reserve return completed on known support";
                 abortTravel(movementSync, lowFlightFailure);
                 return;
@@ -325,7 +342,8 @@ public final class TravelMovement extends Movement {
                     && flight.completion() == ElytraFlyMovement.Completion.FAILED
                     && !(movementSync.onGround.get() && Math.hypot(movementSync.position.get().x - (goal.x + .5),
                             movementSync.position.get().z - (goal.z + .5)) <= TAKEOFF_SEARCH_RADIUS)) {
-                abortTravel(movementSync, "flight leg failed before destination arrival");
+                if (!relaunchAfterShortLanding(movementSync, false))
+                    abortTravel(movementSync, "flight leg failed before destination arrival");
                 return;
             }
             if (currentChild instanceof PathMovement path
@@ -381,6 +399,16 @@ public final class TravelMovement extends Movement {
                 rejectLowFlight("insufficient fireworks to continue; landed on known support");
             }
             if (stage != Stage.PREPARE) stage = Stage.LAND;
+        }
+        if (relaunchSettling) {
+            holdForPlanning(movementSync);
+            if ((movementSync.onGround.get() || movementSync.isGliding())
+                    && !GroundedFlightStop.stopped(movementSync)) {
+                if (++relaunchSettleTicks > 100)
+                    abortTravel(movementSync, "flight leg failed before destination arrival");
+                return; // The fresh launch proof starts from an observed stop.
+            }
+            relaunchSettling = false;
         }
         holdForPlanning(movementSync);
         boolean environmental = xin.bbtt.pathfinding.EnvironmentalTraversal.inWater(
@@ -652,6 +680,66 @@ public final class TravelMovement extends Movement {
         stage = kind == xin.bbtt.flight.FlightTransitions.Kind.TAKEOFF ? Stage.TAKEOFF : Stage.LAND;
         startChild(selected.movement());
         return true;
+    }
+
+    /**
+     * A flight, or the planned return ending it, that came down measurably
+     * closer to the goal than the leg's launch has not shown that the goal is unreachable: start
+     * a fresh, fully proven leg from there instead of abandoning the request. A failed takeoff
+     * or a return to the leg's own launch support still aborts.
+     */
+    private boolean relaunchAfterShortLanding(MovementSync sync, boolean returned) {
+        Vector3d start = flightStartPosition, now = sync.position.get();
+        if (!routeCostMode || !allowFlight || relaunches >= MAX_RELAUNCHES || start == null) return false;
+        // Glide metadata may still be set at touchdown, or clear before it: the relaunch waits
+        // for an observed stop on the ground, and an airborne body first gets a safe landing.
+        // Progress toward the goal, not displacement: a return to the leg's own launch support
+        // has learned nothing new, and relaunching from it would repeat the same leg.
+        double gx = goal.x + .5, gz = goal.z + .5;
+        if (Math.hypot(gx - start.x, gz - start.z) - Math.hypot(gx - now.x, gz - now.z)
+                < RELAUNCH_MIN_PROGRESS) return false;
+        if (sync.countHotbarFireworks() == 0) return false;
+        MovementSync.getLogger().info("Travel: flight {} at {}, {} blocks nearer the goal; relaunching ({}/{})",
+                returned ? "returned to known support" : "landed short", now,
+                Math.round(Math.hypot(gx - start.x, gz - start.z) - Math.hypot(gx - now.x, gz - now.z)),
+                relaunches + 1, MAX_RELAUNCHES);
+        restartFlightPreparation(sync);
+        return true;
+    }
+
+    /**
+     * A walking fallback that has run out of route, standing still on safe support away from
+     * where flight last failed, is the next chance to take off: try a fresh launch proof here.
+     */
+    private boolean relaunchFromStalledWalk(MovementSync sync) {
+        Vector3d now = sync.position.get(), last = lastLaunchAttempt;
+        if (!routeCostMode || !allowFlight || relaunches >= MAX_RELAUNCHES) return false;
+        if (flightStartPosition == null && lowFlightFailure == null) return false;
+        if (last != null && Math.hypot(now.x - last.x, now.z - last.z) < RELAUNCH_MIN_PROGRESS) return false;
+        if (!GroundedFlightStop.stopped(sync) || !sync.hasEquippedElytra()
+                || sync.countHotbarFireworks() == 0) return false;
+        MovementSync.getLogger().info("Travel: walking found no route at {}; retrying flight ({}/{})",
+                now, relaunches + 1, MAX_RELAUNCHES);
+        restartFlightPreparation(sync);
+        return true;
+    }
+
+    private void restartFlightPreparation(MovementSync sync) {
+        relaunches++;
+        lastLaunchAttempt = new Vector3d(sync.position.get());
+        stage = Stage.PREPARE;
+        routeSelected = false;
+        fly = allowFlight;
+        flightRetryBlocked = false;
+        takeoffForLanding = false;
+        lowFlightFailure = null;
+        relocationAttempted = false;
+        relocatedYaw = null;
+        originalDeploymentFailure = null;
+        relocationSettleTicks = 0;
+        relaunchSettling = true;
+        relaunchSettleTicks = 0;
+        holdForPlanning(sync);
     }
 
     private void startFlight() {

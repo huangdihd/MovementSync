@@ -74,6 +74,8 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
     private boolean exhaustionReturn;
     /** The latest completed replan since the current route was bound found no corridor. */
     private boolean forwardDenied;
+    private static final int HAZARD_STAND_TICKS = 20;
+    private int hazardStandTicks;
     private long lastReturnPreviewTick = Long.MIN_VALUE;
     private xin.bbtt.physics.FlightControlAdmission.Failure returnFailure;
     private final xin.bbtt.flight.ReserveMonitor reserveMonitor = new xin.bbtt.flight.ReserveMonitor();
@@ -391,8 +393,9 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
         return points;
     }
 
-    /** The partial route's proven end is near and the planner has answered that it cannot be
-     * extended. A pending or merely unbound replan is still forward progress, not exhaustion. */
+    /** The partial route's proven end is near and the latest finished replan did not extend it
+     * (no corridor, an answer that could not bind, or a replacement that could not be flown).
+     * A replan still running or held for binding is forward progress, not exhaustion. */
     private boolean forwardExhausted(xin.bbtt.world.World world, PhysicsState state) {
         var route = lowRoute;
         if (route == null || lowPursuitRouteStale || !forwardDenied) return false;
@@ -542,8 +545,28 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
         flightTicks++;
         if (state.onGround() && hazardousGroundHandoff(movementSync)) {
             if (!movementSync.isGliding()) {
-                runIfCurrent(() -> GroundedFlightStop.hold(movementSync));
-                if (!GroundedFlightStop.stopped(movementSync)) return;
+                if (!GroundedFlightStop.stopped(movementSync)) {
+                    // Step off harmful support when a walking exit is proven; otherwise crouch.
+                    var exit = xin.bbtt.physics.GroundHazardExit.prove(movementSync.getWorld(),
+                            new PhysicsState(movementSync.position.get(), movementSync.velocity.get(),
+                                    movementSync.onGround.get(), movementSync.fallDistance.get()),
+                            movementSync.getMovementParameters());
+                    runIfCurrent(() -> {
+                        if (exit == null) {
+                            GroundedFlightStop.hold(movementSync);
+                            return;
+                        }
+                        movementSync.clearInput();
+                        movementSync.setYawToward(exit.yaw());
+                        movementSync.setInput(exit.input());
+                    });
+                    // A crouched body standing still with no proven exit is handed to the owner
+                    // (finish keeps the crouch) instead of being held here forever.
+                    hazardStandTicks = exit == null && stationaryOnGround(movementSync) ? hazardStandTicks + 1 : 0;
+                    if (hazardStandTicks < HAZARD_STAND_TICKS) return;
+                    MovementSync.getLogger().info("Flight ended crouched on harmful support with no proven exit at {}",
+                            movementSync.position.get());
+                }
             } else {
                 // Selector treats onGround as LANDED (yaw=0); bypass it until metadata clears.
                 runIfCurrent(() -> {
@@ -722,6 +745,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     lowRoute = previousLowRoute;
                     localGoto.observeRoute(movementSync, this, lowRoute);
                     previousLowRoute = null;
+                    forwardDenied = true; // The extension could not be flown; the old end stands.
                 } else if (executed.tick() - lowRouteAcceptedPhysicsTick >= ROUTE_TRIAL_TICKS) previousLowRoute = null;
             }
             // Revoke stale navigation geometry, not local control. The fresh live-goal
@@ -1589,7 +1613,10 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                 : target.aim(state);
         if (heldReplan != null && !pursuit) {
             var held = heldReplan;
-            if (flightTicks > heldReplanUntil || held.route().passedEndpoint(state.position())) heldReplan = null;
+            if (flightTicks > heldReplanUntil || held.route().passedEndpoint(state.position())) {
+                heldReplan = null;
+                forwardDenied = true; // The held corridor was never entered.
+            }
             else runIfCurrent(() -> {
                 if (!isFinished() && acceptLowRoute(sync, state, held, endpoint, lowPlanPredictionTicks, false)) {
                     MovementSync.getLogger().info("Low-altitude replan bound after hold: tick={} position={}",
@@ -1624,6 +1651,8 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     && result.route().terrainValidated()
                     && !result.route().passedEndpoint(state.position()) ? result : null;
             heldReplanUntil = flightTicks + HELD_REPLAN_TICKS;
+            // A finished answer that can neither bind nor be held does not extend the route.
+            if (!pursuit && !replanAccepted && heldReplan == null) forwardDenied = true;
             if (!pursuit && result != null && !replanAccepted)
                 MovementSync.getLogger().info("Low-altitude replan not bound: tick={} position={} destinationShift={} routeStart={} returning={} terrainValidated={} contains={} reconciles={} passedEndpoint={}",
                         flightTicks, state.position(), Math.sqrt(result.destination().distanceSquared(resultEndpoint)),
@@ -1862,6 +1891,13 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             target = new xin.bbtt.physics.FixedFlightTarget(best);
             targetBelowRoof = true;
         }
+    }
+
+    /** Physically still on the ground, without the safe-support condition of a completed stop. */
+    private static boolean stationaryOnGround(MovementSync sync) {
+        var velocity = sync.velocity.get();
+        return sync.onGround.get() && !sync.isGliding() && !sync.hasAttachedFirework()
+                && velocity.x == 0 && velocity.z == 0 && velocity.y <= 0;
     }
 
     static boolean hazardousGroundHandoff(MovementSync sync) {
