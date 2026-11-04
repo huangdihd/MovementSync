@@ -77,6 +77,19 @@ public final class KnownLandingReserve {
 
     public static LaunchResult launchAssessment(World world, PhysicsState state, MovementParameters parameters,
             HazardRecovery.Context resources, float yaw, float pitch, java.util.List<Vector3d> sites) {
+        return launchAssessment(world, state, parameters, resources, yaw, pitch, sites, null, null);
+    }
+
+    /**
+     * {@code standing} is the support the body is launching from, observed stopped on it. It is a
+     * return site for this launch even when it is too small for a broad glide landing area: the
+     * body is on it now. Null when the launch support is not such an observed stop.
+     * {@code route} is the planned corridor the launch will fly; when every fixed-heading
+     * excursion is blocked (a cave turns within the excursion), the excursion follows it instead.
+     */
+    public static LaunchResult launchAssessment(World world, PhysicsState state, MovementParameters parameters,
+            HazardRecovery.Context resources, float yaw, float pitch, java.util.List<Vector3d> sites,
+            Vector3d standing, java.util.List<Vector3d> route) {
         if (state == null) return new LaunchResult(LaunchReason.BLOCKED_EXCURSION,
                 java.util.List.of(), 0, 0, resources.cooldownTicks(), resources.guaranteedBoostTicks(), null);
         // Validate before scheduling: invalid confirmed boost must not throw or become free fuel.
@@ -88,22 +101,39 @@ public final class KnownLandingReserve {
         // Only geometric blockage permits a climbing alternative; resource rejection remains authoritative.
         for (float excursionPitch : new float[] {pitch, -10, -30}) {
             attempts.add(excursionPitch);
-            last = launchExcursion(world, state, parameters, resources, yaw, excursionPitch, sites, attempts);
+            last = launchExcursion(world, state, parameters, resources, yaw, excursionPitch, sites, standing,
+                    null, attempts);
             if (last.reason() != LaunchReason.BLOCKED_EXCURSION) return last;
+        }
+        if (route != null && route.size() > 1) {
+            attempts.add(Float.NaN); // Recorded as the route-following attempt.
+            last = launchExcursion(world, state, parameters, resources, yaw, pitch, sites, standing,
+                    route, attempts);
         }
         return last;
     }
 
     private static LaunchResult launchExcursion(World world, PhysicsState state, MovementParameters parameters,
             HazardRecovery.Context resources, float yaw, float pitch, java.util.List<Vector3d> sites,
-            java.util.List<Float> attempts) {
+            Vector3d standing, java.util.List<Vector3d> route, java.util.List<Float> attempts) {
         int[] flights = resources.rocketFlightDurations();
         var schedule = FireworkSchedule.confirmed(flights, flights.length, resources.cooldownTicks(),
                 resources.guaranteedBoostTicks(), 0);
         // Account for deployment and the first outward reuse window, then retain a return
         // estimate plus an unused safety rocket. A supported origin is not free launch.
+        int waypoint = 1;
         for (int tick = 0; tick < 40; tick++) {
             var resource = schedule.nextTick();
+            if (route != null) {
+                // Pursue the next corridor waypoint, as the executing controller does.
+                Vector3d p = state.position();
+                while (waypoint < route.size() - 1
+                        && Math.hypot(route.get(waypoint).x - p.x, route.get(waypoint).z - p.z) < 3) waypoint++;
+                Vector3d aim = route.get(waypoint);
+                double dx = aim.x - p.x, dy = aim.y - p.y, dz = aim.z - p.z;
+                if (Math.hypot(dx, dz) > 1.0e-6) yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+                pitch = (float) Math.max(-40, Math.min(20, -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)))));
+            }
             var next = new GlidingPhysics(yaw, pitch, resource.powered(), PlayerInput.NONE, parameters)
                     .step(world, state, PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
             if (!FlightSafety.knownStep(world, state, next) || next.onGround()
@@ -120,7 +150,7 @@ public final class KnownLandingReserve {
         int[] remaining = java.util.Arrays.copyOfRange(flights, checkpoint.consumed(), flights.length);
         var reserve = new HazardRecovery.Context(remaining, checkpoint.cooldownTicks(),
                 checkpoint.boostTicks() > 0, resources.memory(), checkpoint.boostTicks());
-        var result = assess(world, state, parameters, reserve, sites, 10, 1);
+        var result = assess(world, state, parameters, reserve, sites, 10, 1, standing);
         return new LaunchResult(launchReason(result), attempts, 40, checkpoint.consumed(),
                 checkpoint.cooldownTicks(), checkpoint.boostTicks(), result);
     }
@@ -165,6 +195,13 @@ public final class KnownLandingReserve {
     public static Result assess(World world, PhysicsState state, MovementParameters movement,
             HazardRecovery.Context resources, Collection<Vector3d> knownSites,
             int confirmationDelayTicks, int safetyMarginRockets) {
+        return assess(world, state, movement, resources, knownSites, confirmationDelayTicks, safetyMarginRockets, null);
+    }
+
+    /** As above, plus an exact launch support that need not offer a broad landing area. */
+    public static Result assess(World world, PhysicsState state, MovementParameters movement,
+            HazardRecovery.Context resources, Collection<Vector3d> knownSites,
+            int confirmationDelayTicks, int safetyMarginRockets, Vector3d standing) {
         if (safetyMarginRockets < 0) throw new IllegalArgumentException("Negative safety margin");
         int[] flights = resources.rocketFlightDurations();
         boolean valid = confirmationDelayTicks >= 0 && confirmationDelayTicks <= 600
@@ -186,6 +223,8 @@ public final class KnownLandingReserve {
                 Vector3d site = VanillaGlideMode.landingSite(world, remembered.x, remembered.z, remembered.y);
                 if (site != null && Math.abs(site.y - remembered.y) <= 1.0e-6) candidates.add(site);
             }
+            if (standing != null && standing.isFinite() && standingSupport(world, standing))
+                candidates.add(new Vector3d(standing));
             candidates.sort(Comparator.comparingDouble(site ->
                     Math.hypot(site.x - state.position().x, site.z - state.position().z)));
             Result firstFailure = null;
@@ -257,6 +296,18 @@ public final class KnownLandingReserve {
         if (count < 0) return null;
         return new Result(Status.VALID, path.get(path.size() - 1), count, safetyMarginRockets,
                 flights.length - count - safetyMarginRockets, true, true, path);
+    }
+
+    /** Loaded, supported under the feet, a free body, and no contact harm: where a body can stand. */
+    static boolean standingSupport(World world, Vector3d feet) {
+        for (int cx = (int) Math.floor(feet.x - 2.1) >> 4; cx <= (int) Math.floor(feet.x + 2.1) >> 4; cx++)
+            for (int cz = (int) Math.floor(feet.z - 2.1) >> 4; cz <= (int) Math.floor(feet.z + 2.1) >> 4; cz++)
+                if (!world.chunkLoaded(cx, cz)) return false;
+        double r = PlayerPose.HALF_WIDTH;
+        return world.isBoxColliding(feet.x - r, feet.y - .01, feet.z - r, feet.x + r, feet.y, feet.z + r)
+                && !world.isBoxColliding(feet.x - r, feet.y + 1.0e-6, feet.z - r, feet.x + r,
+                        feet.y + PlayerPose.STANDING.height(), feet.z + r)
+                && FlightHazards.safeLanding(world, feet);
     }
 
     private static Result failure(Status status, Vector3d site, int margin, boolean resources, boolean geometry) {

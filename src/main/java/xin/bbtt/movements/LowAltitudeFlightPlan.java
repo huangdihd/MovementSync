@@ -226,11 +226,16 @@ final class LowAltitudeFlightPlan {
         var shore = ElytraFlightController.landingSite(world, state.position().x, state.position().z,
                 state.position().y);
         if (shore != null) sites.add(shore);
+        // Standing still on support too small for a broad glide landing area (a ledge) is still
+        // a support the body can return to for this launch.
+        Vector3d standing = shore == null && state.onGround() && state.velocity().x == 0 && state.velocity().z == 0
+                ? new Vector3d(state.position()) : null;
         // The supported sample costs zero; it is not the launch/deployment excursion.
-        boolean excursion = state.onGround() && shore != null && FlightHazards.safeLanding(world, state.position());
+        boolean excursion = state.onGround() && (shore != null || standing != null)
+                && FlightHazards.safeLanding(world, state.position());
         KnownLandingReserve.LaunchResult launch = excursion ? KnownLandingReserve.launchAssessment(world,
                 deployment(world, state, parameters, result.yaw(), result.pitch()), parameters,
-                resources, result.yaw(), result.pitch(), sites) : null;
+                resources, result.yaw(), result.pitch(), sites, standing, result.route().waypoints()) : null;
         var reserve = excursion ? launch.reserve()
                 : KnownLandingReserve.assess(world, state, parameters, resources, sites, 10, 1);
         var reason = excursion ? launch.reason() : KnownLandingReserve.launchReason(reserve);
@@ -240,7 +245,8 @@ final class LowAltitudeFlightPlan {
                 reason, state.position(), state.velocity(), state.onGround(), state.pose(), state.fallDistance(),
                 java.util.Arrays.toString(resources.rocketFlightDurations()), resources.cooldownTicks(),
                 resources.guaranteedBoostTicks(), resources.attached(),
-                excursion ? "deployment-excursion/knownSites+current-shore" : "current-state/knownSites+current-shore",
+                excursion ? standing != null ? "deployment-excursion/knownSites+standing-ledge"
+                        : "deployment-excursion/knownSites+current-shore" : "current-state/knownSites+current-shore",
                 shore, sites, result.yaw(), result.pitch(),
                 launch == null ? java.util.List.of() : launch.attemptedPitches(), launch, reserve);
         return false;

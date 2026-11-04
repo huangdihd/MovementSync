@@ -60,6 +60,66 @@ final class LaunchRejectionDiagnosticTest {
         assertEquals(KnownLandingReserve.Status.NO_SITE, result.reserve().status());
     }
 
+    @Test void launchLedgeTooSmallForAGlideLandingAreaIsStillAReturnSite() {
+        // One-block stone column out of a lava sea: no 5x5 landing area anywhere.
+        BlockState lava = new BlockState("minecraft:lava", 0, Map.of(), "empty", 0, false, "LAVA");
+        var sea = new World() {
+            @Override public boolean chunkLoaded(int x, int z) { return true; }
+            @Override public BlockState getBlockStateAt(Vector3d p) {
+                if (p.x >= 0 && p.x < 1 && p.z >= 0 && p.z < 1 && p.y < 80) return STONE;
+                return p.y < 31 ? lava : AIR;
+            }
+        };
+        var ledge = new Vector3d(.5, 80, .5);
+        var launch = new PhysicsState(new Vector3d(.5, 81.5, .5), new Vector3d(), false);
+        int[] rockets = new int[16];
+        java.util.Arrays.fill(rockets, 1);
+        var resources = new HazardRecovery.Context(rockets, 0, false, null, 0);
+        assertNull(ElytraFlightController.landingSite(sea, ledge.x, ledge.z, ledge.y + 1),
+                "fixture ledge must be too small for a broad landing area");
+
+        var without = KnownLandingReserve.launchAssessment(sea, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(ledge));
+        assertEquals(KnownLandingReserve.LaunchReason.NO_ANCHOR, without.reason());
+
+        var with = KnownLandingReserve.launchAssessment(sea, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(), ledge, null);
+        assertEquals(KnownLandingReserve.LaunchReason.ADMITTED, with.reason());
+        assertEquals(ledge, with.reserve().returnSite());
+
+        var floating = KnownLandingReserve.launchAssessment(sea, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(), new Vector3d(5.5, 80, 5.5), null);
+        assertEquals(KnownLandingReserve.LaunchReason.NO_ANCHOR, floating.reason(),
+                "a standing site needs real support under the feet");
+    }
+
+    @Test void caveTurnWithinTheExcursionIsCheckedAlongThePlannedRoute() {
+        // A cave hall: solid floor below y=78, roof from y=90, wall at z=30, open to +x.
+        var cave = new World() {
+            @Override public boolean chunkLoaded(int x, int z) { return true; }
+            @Override public BlockState getBlockStateAt(Vector3d p) {
+                return p.y < 78 || p.y >= 90 || p.z >= 30 || p.z < -3 || p.x < -3 ? STONE : AIR;
+            }
+        };
+        var launch = new PhysicsState(new Vector3d(.5, 81.5, .5), new Vector3d(), false);
+        int[] rockets = new int[16];
+        java.util.Arrays.fill(rockets, 1);
+        var resources = new HazardRecovery.Context(rockets, 0, false, null, 0);
+        var standing = new Vector3d(.5, 78, .5);
+
+        var straight = KnownLandingReserve.launchAssessment(cave, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(), standing, null);
+        assertEquals(KnownLandingReserve.LaunchReason.BLOCKED_EXCURSION, straight.reason(),
+                "fixture must block every fixed-heading excursion");
+
+        var route = List.of(new Vector3d(.5, 81.5, .5), new Vector3d(10, 82, 10), new Vector3d(150, 82, 12));
+        var routed = KnownLandingReserve.launchAssessment(cave, launch, MovementParameters.DEFAULT,
+                resources, 0, 0, List.of(), standing, route);
+        assertEquals(KnownLandingReserve.LaunchReason.ADMITTED, routed.reason());
+        assertEquals(4, routed.attemptedPitches().size());
+        assertTrue(Float.isNaN(routed.attemptedPitches().get(3)), "the route-following attempt is recorded");
+    }
+
     @Test void onlyProvenEstimateWithInsufficientSurplusIsInventoryMargin() {
         for (var status : List.of(KnownLandingReserve.Status.UNPROVEN,
                 KnownLandingReserve.Status.BLOCKED_OR_UNKNOWN)) {
