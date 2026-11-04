@@ -61,6 +61,9 @@ public final class TravelMovement extends Movement {
     private static final int MAX_RELAUNCHES = 3;
     private static final double RELAUNCH_MIN_PROGRESS = 16;
     private int relaunches;
+    /** A takeoff that came straight back down can simply be tried again, a bounded number of times. */
+    private static final int MAX_TAKEOFF_RETRIES = 2;
+    private int takeoffRetries;
     private boolean relaunchSettling;
     private int relaunchSettleTicks;
     /** Where flight was last attempted or rejected; a stalled walk retries only from elsewhere. */
@@ -345,7 +348,8 @@ public final class TravelMovement extends Movement {
                     && flight.completion() == ElytraFlyMovement.Completion.FAILED
                     && !(movementSync.onGround.get() && Math.hypot(movementSync.position.get().x - (goal.x + .5),
                             movementSync.position.get().z - (goal.z + .5)) <= TAKEOFF_SEARCH_RADIUS)) {
-                if (!relaunchAfterShortLanding(movementSync, false) && !walkAfterFailedLeg(movementSync))
+                if (!relaunchAfterShortLanding(movementSync, false) && !retryFailedTakeoff(movementSync)
+                        && !walkAfterFailedLeg(movementSync))
                     abortTravel(movementSync, "flight leg failed before destination arrival");
                 return;
             }
@@ -707,6 +711,24 @@ public final class TravelMovement extends Movement {
                 Math.round(Math.hypot(gx - start.x, gz - start.z) - Math.hypot(gx - now.x, gz - now.z)),
                 relaunches + 1, MAX_RELAUNCHES);
         restartFlightPreparation(sync);
+        return true;
+    }
+
+    /**
+     * A flight leg that came back down without getting anywhere (the rocket was not lit in time
+     * after deployment, say) is a failed takeoff, not evidence against the route: the bounded
+     * retry starts a fresh launch from where the body stopped. It keeps the relaunch budget.
+     */
+    private boolean retryFailedTakeoff(MovementSync sync) {
+        Vector3d start = flightStartPosition, now = sync.position.get();
+        if (!routeCostMode || !allowFlight || start == null || takeoffRetries >= MAX_TAKEOFF_RETRIES) return false;
+        if (Math.hypot(now.x - start.x, now.z - start.z) >= RELAUNCH_MIN_PROGRESS) return false;
+        if (sync.countHotbarFireworks() == 0) return false;
+        takeoffRetries++;
+        MovementSync.getLogger().info("Travel: takeoff failed at {}; retrying the launch ({}/{})",
+                now, takeoffRetries, MAX_TAKEOFF_RETRIES);
+        restartFlightPreparation(sync);
+        relaunches--; // A retried takeoff is not a relaunch from a new landing.
         return true;
     }
 

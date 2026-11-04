@@ -122,13 +122,41 @@ final class TravelRelaunchTest {
         assertEquals(0, sync.aborts);
     }
 
-    @Test void landingWithoutProgressStillAborts() {
+    @Test void failedTakeoffIsRetriedFromWhereTheBodyStopped() {
         start(true);
+        landAt(4.5);
+
+        assertFalse(travel.isFinished(), "a takeoff that came straight back down is retried");
+        assertEquals(0, sync.aborts);
+        relaunch();
+        assertEquals(2, flights.size(), "the retry is a fresh flight");
+    }
+
+    @Test void landingWithoutProgressAbortsOnceTakeoffRetriesAreSpent() {
+        start(true);
+        for (int retry = 1; retry <= 2; retry++) {
+            landAt(4.5);
+            assertFalse(travel.isFinished(), "retry " + retry);
+            relaunch();
+            assertEquals(retry + 1, flights.size());
+        }
         landAt(4.5);
 
         assertTrue(travel.isFinished());
         assertEquals(1, sync.aborts);
         assertEquals("flight leg failed before destination arrival", sync.reason);
+    }
+
+    @Test void takeoffRetriesKeepTheRelaunchBudget() {
+        start(true);
+        landAt(4.5);
+        relaunch();
+        for (int leg = 1; leg <= 3; leg++) {
+            landAt(40.5 * leg);
+            assertFalse(travel.isFinished(), "relaunch " + leg + " after a retried takeoff");
+            relaunch();
+        }
+        assertEquals(5, flights.size(), "one retry and three relaunches");
     }
 
     @Test void takeoffWithoutProgressWalksTheCompleteWalkingRouteInstead() {
@@ -138,13 +166,17 @@ final class TravelRelaunchTest {
                 new PathStep(new xin.bbtt.pathfinding.Node(400, 64, 0),
                         xin.bbtt.pathfinding.BuiltinMovementType.WALK));
         start(true);
+        for (int retry = 1; retry <= 2; retry++) {
+            landAt(1.5);
+            relaunch();
+        }
         landAt(1.5);
 
         assertFalse(travel.isFinished(), "flight only won on cost; the walking route still reaches the goal");
         assertEquals(0, sync.aborts);
         travel.onTick();
         assertEquals(1, walks.size(), "the request walks once the body is down");
-        assertEquals(1, flights.size(), "no relaunch from where the takeoff failed");
+        assertEquals(3, flights.size(), "the takeoff was retried, then the request walks");
     }
 
     @Test void landingWithoutFireworksStillAborts() {
