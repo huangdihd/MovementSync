@@ -932,6 +932,13 @@ public final class FlightControlAdmission {
                 : new HazardObservation(Observation.CLEAR, Double.NaN);
     }
 
+    /** Ticks of thrust the next hotbar rocket can give (its longest lifetime); twelve without one. */
+    private static int poweredSweepTicks(MovementSync sync) {
+        int[] durations = sync.inventoryManager.getHotbarFireworkFlightDurations();
+        return durations.length == 0 ? 12
+                : Math.max(12, FireworkSchedule.lifetimeBounds(durations[0]).maximumPoweredTicks());
+    }
+
     private static SweepStatus fallbackSweep(MovementSync sync, PhysicsState state,
             float yaw, float pitch, boolean powered) {
         return fallbackSweep(sync, state, yaw, pitch, powered, null);
@@ -939,8 +946,10 @@ public final class FlightControlAdmission {
 
     private static SweepStatus fallbackSweep(MovementSync sync, PhysicsState state,
             float yaw, float pitch, boolean powered, WaypointFlightTarget corridor) {
-        // Six unpowered delay ticks and twelve powered ticks, no terminal search.
-        for (int i = 0; i < (powered ? 12 : 6); i++) {
+        // Six unpowered delay ticks, or the next rocket's whole boost: a heading clear for only
+        // part of it can ram a pocket wall at full rocket speed. No terminal search.
+        int ticks = powered ? poweredSweepTicks(sync) : 6;
+        for (int i = 0; i < ticks; i++) {
             var next = new GlidingPhysics(yaw, pitch, powered, PlayerInput.NONE,
                     sync.getMovementParameters()).step(sync.getWorld(), state,
                             PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
@@ -1025,8 +1034,14 @@ public final class FlightControlAdmission {
             // Registration is not permission to override normal descent or climb
             // through a roof. Legacy shallow recovery needs an actual safe sweep.
             var state = snapshot(sync).state();
+            // A steep dive is not a planned descent once its prefix is gone: held, it spends the
+            // height a later proof needs and flies on into whatever it was diving past.
+            // Near the route's goal the same pitch is the planned arrival descent.
+            var goal = emergencyCorridor.goal();
+            boolean heldDive = sync.pitch.get() >= HELD_DIVE_PITCH
+                    && Math.hypot(goal.x - state.position().x, goal.z - state.position().z) > ARRIVAL_DESCENT_RADIUS;
             boolean checked = sync.getWorld().readTerrain(() ->
-                    (state.fallDistance() <= 1
+                    (state.fallDistance() <= 1 || heldDive
                         || fallbackHazard(sync, state).status() == Observation.HAZARD)
                     // Attachment may begin or end after this snapshot; both futures must be safe.
                     && fallbackSweep(sync, state, emergencyYaw, -20f,
@@ -1036,10 +1051,47 @@ public final class FlightControlAdmission {
             if (checked) {
                 sync.setYawToward(emergencyYaw);
                 sync.pitch.set(-20f);
+            } else if (heldDive) {
+                float[] level = levelOut(sync, state);
+                if (level != null) {
+                    MovementSync.getLogger().info("Flight emergency level-out: yaw={} pitch={} from pitch={} pos={}",
+                            level[0], level[1], sync.pitch.get(), state.position());
+                    sync.setYawToward(level[0]);
+                    sync.pitch.set(level[1]);
+                }
             }
         }
         // Return responsibility to the existing movement planner. No fabricated descent,
         // no callback/search under this monitor, and no claim that residual motion is safe.
+    }
+
+    /** Pitch at or beyond which an abandoned attitude is a dive rather than a glide. */
+    private static final float HELD_DIVE_PITCH = 40f;
+    private static final double ARRIVAL_DESCENT_RADIUS = 32;
+    private static final float[] LEVEL_OUT_PITCHES = {-20f, -10f, 0f};
+
+    /**
+     * The first attitude, nearest the route heading and then the held heading, whose unpowered
+     * and powered sweeps are both collision- and damage-free; null when none is. Not a proof:
+     * only a shallower unproven attitude than the dive, for the planner to resume from.
+     */
+    private float[] levelOut(MovementSync sync, PhysicsState state) {
+        float[] chosen = {Float.NaN, Float.NaN};
+        float[] bases = {emergencyYaw, sync.yaw.get()};
+        sync.getWorld().readTerrain(() -> {
+            for (float base : bases)
+                for (float offset : FALLBACK_ESCAPE_YAW_OFFSETS)
+                    for (float pitch : LEVEL_OUT_PITCHES) {
+                        float yaw = base + offset;
+                        if (fallbackSweep(sync, state, yaw, pitch, false) != SweepStatus.SAFE
+                                || fallbackSweep(sync, state, yaw, pitch, true) != SweepStatus.SAFE) continue;
+                        chosen[0] = yaw;
+                        chosen[1] = pitch;
+                        return true;
+                    }
+            return false;
+        });
+        return Float.isNaN(chosen[0]) ? null : chosen;
     }
 
     private static boolean poweredSafe(MovementSync sync, Envelope envelope) {
