@@ -186,8 +186,8 @@ public final class TravelMovement extends Movement {
                         * GROUND_EQUIVALENT_BLOCKS_PER_SECOND;
             }
             @Override public Movement walk(List<PathStep> path, Vector3i destination, boolean intermediate) {
-                PathMovement movement = new PathMovement(path, -1, false, destination, -1, generation)
-                        .yieldingUnexpectedFalls();
+                PathMovement movement = new PathMovement(path, -1, digs(path), destination, -1, generation)
+                        .yieldingUnexpectedFalls().runningChildrenInline().limitingDigs(DIG_BLOCKS_PER_LEG);
                 return intermediate ? movement.asIntermediateLeg(TravelMovement.this.goal) : movement;
             }
             @Override public xin.bbtt.inventory.InventoryManager.ElytraAction prepareFlight() {
@@ -356,6 +356,20 @@ public final class TravelMovement extends Movement {
             if (currentChild instanceof PathMovement path
                     && path.completion() == PathMovement.Completion.FAILED) {
                 abortTravel(movementSync, "walking leg failed: " + path.failureReason());
+                return;
+            }
+            if (currentChild instanceof PathMovement path
+                    && path.completion() == PathMovement.Completion.DIG_LIMIT) {
+                // A leg that dug its allowance has moved the body somewhere new: try flight from
+                // there first, otherwise dig on with a fresh leg toward the goal.
+                if (relaunchAfterDigging(movementSync)) return;
+                List<PathStep> next = legs.plan(goal);
+                if (stopped || finished || !movementSync.isNavigationRequestCurrent(generation)) return;
+                if (next.size() > 1) {
+                    MovementSync.getLogger().info("Travel: dig allowance spent at {}; digging on", movementSync.position.get());
+                    stage = Stage.WALK;
+                    startChild(legs.walk(next, goal, false));
+                } else abortTravel(movementSync, "digging route exhausted");
                 return;
             }
             if (currentChild instanceof PathMovement path
@@ -819,10 +833,66 @@ public final class TravelMovement extends Movement {
     private List<PathStep> pathTo(Vector3i destination) {
         Vector3d position = MovementSync.INSTANCE.position.get();
         Node start = new Node((int) Math.floor(position.x), StandablePositionResolver.nodeY(position.y), (int) Math.floor(position.z));
-        DStarLite.PathResult result = new DStarLite(start, new Node(destination.x, destination.y, destination.z),
-                MovementSync.INSTANCE.getWorld()).findRoute(5000);
-        lastWalkingCost = result.complete() ? result.cost() : Double.POSITIVE_INFINITY;
-        return result.path();
+        Node target = new Node(destination.x, destination.y, destination.z);
+        DStarLite.PathResult result = new DStarLite(start, target, MovementSync.INSTANCE.getWorld()).findRoute(5000);
+        if (!result.complete() && digFallback()) {
+            // Enclosed by walls and lava, a ledge has no walking route at all: dig out. DIG edges
+            // cost 100 more per opening, so this search still prefers any route that needs none.
+            DStarLite.PathResult dug = new DStarLite(start, target,
+                    new xin.bbtt.pathfinding.DefaultPathfindingContext(MovementSync.INSTANCE.getWorld(), true))
+                    .findRoute(DIG_SEARCH_BUDGET);
+            if (dug.complete() || dug.path().size() > result.path().size()) {
+                MovementSync.getLogger().info("Travel: no walking route from {}; digging route complete={} steps={} digs={}",
+                        start, dug.complete(), dug.path().size(), dug.path().stream()
+                                .filter(step -> step.getType() == xin.bbtt.pathfinding.BuiltinMovementType.DIG).count());
+                result = dug;
+            }
+        }
+        List<PathStep> path = result.path();
+        boolean complete = result.complete();
+        int cut = digCutoff(path);
+        if (cut < path.size()) {
+            // Digging is a way out of an enclosure, not a tunnel to the goal: walk to the last
+            // allowed opening; a stalled walk relaunches from there.
+            path = List.copyOf(path.subList(0, cut));
+            complete = false;
+        }
+        lastWalkingCost = complete ? result.cost() : Double.POSITIVE_INFINITY;
+        return path;
+    }
+
+    private static final int DIG_SEARCH_BUDGET = 20000;
+    /** Blocks one walking leg may break (about a dozen body-high openings) before flight is reconsidered. */
+    static final int DIG_BLOCKS_PER_LEG = 24;
+
+    /** After a digging leg: a fresh launch attempt from the new position, within the relaunch budget. */
+    private boolean relaunchAfterDigging(MovementSync sync) {
+        Vector3d now = sync.position.get(), last = lastLaunchAttempt;
+        if (!routeCostMode || !allowFlight || relaunches >= MAX_RELAUNCHES) return false;
+        if (last != null && Math.hypot(now.x - last.x, now.z - last.z) < RELAUNCH_MIN_PROGRESS) return false;
+        if (!sync.hasEquippedElytra() || sync.countHotbarFireworks() == 0) return false;
+        MovementSync.getLogger().info("Travel: dug through to {}; retrying flight ({}/{})",
+                now, relaunches + 1, MAX_RELAUNCHES);
+        restartFlightPreparation(sync);
+        return true;
+    }
+    static final int MAX_DIG_STEPS = 12;
+
+    /** The path length up to (excluding) its first dig step beyond {@link #MAX_DIG_STEPS}. */
+    static int digCutoff(List<PathStep> path) {
+        int digs = 0;
+        for (int i = 0; i < path.size(); i++)
+            if (path.get(i).getType() == xin.bbtt.pathfinding.BuiltinMovementType.DIG && ++digs > MAX_DIG_STEPS) return i;
+        return path.size();
+    }
+
+    /** Digging is a way out once flight has been tried here, not a route choice made up front. */
+    private boolean digFallback() {
+        return routeCostMode && (lowFlightFailure != null || flightStartPosition != null);
+    }
+
+    private static boolean digs(List<PathStep> path) {
+        return path.stream().anyMatch(step -> step.getType() == xin.bbtt.pathfinding.BuiltinMovementType.DIG);
     }
 
     private boolean approachTakeoff() {

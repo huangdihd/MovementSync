@@ -17,6 +17,8 @@ public class PathMovement extends Movement {
     private static final double DEFAULT_FOLLOW_KEEP_DISTANCE = 1.0;
     /** Ten seconds of execution opportunities without a new completed node is livelock. */
     private static final int MAX_TICKS_WITHOUT_NODE_PROGRESS = 200;
+    /** Digging a body-high opening by hand takes about 80 ticks; leave room for replans around it. */
+    private static final int MAX_DIGGING_TICKS_WITHOUT_NODE_PROGRESS = 600;
 
     private Movement placement;
     private int placementTicks;
@@ -33,9 +35,8 @@ public class PathMovement extends Movement {
     /** Physical checkpoint for the currently executing edge (including vertical motion). */
     private Vector3d lastProgressPos = null;
     private int stuckTicks = 0;
-    private final PathProgressWatchdog progressWatchdog = new PathProgressWatchdog(
-            MAX_TICKS_WITHOUT_NODE_PROGRESS
-    );
+    private final int maxTicksWithoutNodeProgress;
+    private final PathProgressWatchdog progressWatchdog;
     /** While following, stay put as long as the target is within this horizontal distance (squared). */
     private final double followKeepDistanceSq;
     /** Immutable permission attached to this path and every internal replan. */
@@ -48,7 +49,7 @@ public class PathMovement extends Movement {
     private final long requestGeneration;
     private org.joml.Vector3i navigationGoal;
     private boolean intermediateLeg;
-    public enum Completion { NORMAL, UNEXPECTED_FALL, FAILED }
+    public enum Completion { NORMAL, UNEXPECTED_FALL, FAILED, DIG_LIMIT }
     public enum FailureReason { NO_PROGRESS, UNSAFE_ROUTE, INVALID_GOAL }
     private final java.util.Set<xin.bbtt.pathfinding.ExcludingPathfindingContext.Transition> rejectedTransitions =
             new java.util.HashSet<>();
@@ -57,6 +58,10 @@ public class PathMovement extends Movement {
     /** An exhausted partial route waits for terrain updates, with bounded retry frequency. */
     private boolean waitingForRoute;
     private boolean yieldUnexpectedFalls;
+    /** Run dig steps as this movement's own child: a parent's leg must not be stopped by the controller. */
+    private boolean inlineChildren;
+    /** Blocks an inline-digging leg may still break before handing back to its parent; -1 is unbounded. */
+    private int digBlocksLeft = -1;
 
     public Completion completion() { return completion; }
 
@@ -66,6 +71,25 @@ public class PathMovement extends Movement {
     /** Only a parent that handles {@link Completion#UNEXPECTED_FALL} may ask for it; others keep replanning after landing. */
     public PathMovement yieldingUnexpectedFalls() {
         yieldUnexpectedFalls = true;
+        return this;
+    }
+
+    /**
+     * For a leg owned by a parent movement (travel): dig steps run inside this movement, as
+     * placement does, instead of being inserted ahead of the controller's current movement.
+     * Insertion stops the current movement, and a parent that is stopped does not resume.
+     */
+    public PathMovement runningChildrenInline() {
+        inlineChildren = true;
+        return this;
+    }
+
+    /**
+     * After breaking {@code blocks} blocks the leg ends with {@link Completion#DIG_LIMIT} instead of
+     * digging on: the parent then decides, from the new position, whether to fly or dig further.
+     */
+    public PathMovement limitingDigs(int blocks) {
+        digBlocksLeft = blocks;
         return this;
     }
 
@@ -102,6 +126,9 @@ public class PathMovement extends Movement {
         this.path = path;
         this.followKeepDistanceSq = followKeepDistance * followKeepDistance;
         this.allowDigging = allowDigging;
+        this.maxTicksWithoutNodeProgress = allowDigging
+                ? MAX_DIGGING_TICKS_WITHOUT_NODE_PROGRESS : MAX_TICKS_WITHOUT_NODE_PROGRESS;
+        this.progressWatchdog = new PathProgressWatchdog(maxTicksWithoutNodeProgress);
         this.requestedGoal = requestedGoal == null ? null : new org.joml.Vector3i(requestedGoal);
         this.requestedFollowTargetId = requestedFollowTargetId;
         this.requestGeneration = requestGeneration;
@@ -280,7 +307,15 @@ public class PathMovement extends Movement {
                 if (customMovement instanceof NavigationBoundMovement navigationBound) {
                     navigationBound.bindNavigationRequest(requestGeneration);
                 }
-                if (customMovement instanceof PlaceBlockMovement || customMovement instanceof PillarMovement) {
+                if (inlineChildren && customMovement instanceof DigBlockMovement && digBlocksLeft == 0) {
+                    completion = Completion.DIG_LIMIT;
+                    stopHorizontal();
+                    setFinished(true);
+                    return;
+                }
+                if (inlineChildren && customMovement instanceof DigBlockMovement && digBlocksLeft > 0) digBlocksLeft--;
+                if (customMovement instanceof PlaceBlockMovement || customMovement instanceof PillarMovement
+                        || inlineChildren && customMovement instanceof DigBlockMovement) {
                     stopHorizontal();
                     placement = customMovement;
                     placementTicks = 0;
@@ -657,7 +692,7 @@ public class PathMovement extends Movement {
                                     ? ": loaded destination has no supported arrival position"
                                     : failureReason == FailureReason.UNSAFE_ROUTE
                                     ? ": no continuation after unsafe departure was excluded"
-                                    : ": no new node for " + MAX_TICKS_WITHOUT_NODE_PROGRESS + " execution ticks"));
+                                    : ": no new node for " + maxTicksWithoutNodeProgress + " execution ticks"));
                 } else {
                     MovementSync.INSTANCE.setActiveGoal(null);
                 }
@@ -669,7 +704,7 @@ public class PathMovement extends Movement {
         var sync = MovementSync.INSTANCE;
         MovementSync.getLogger().warn(
                 "Pathfinding aborted: no new path node completed for {} execution ticks despite replanning; position={}, goal={}, step={}/{}, currentNode={}, previous={}, next={}, velocity={}, onGround={}, feetBlock={}, belowBlock={}, nearbySupport={}, waitingForRoute={}",
-                MAX_TICKS_WITHOUT_NODE_PROGRESS, currentPos, requestedGoal,
+                maxTicksWithoutNodeProgress, currentPos, requestedGoal,
                 currentIndex, path.size(),
                 new Node((int) Math.floor(currentPos.x), StandablePositionResolver.nodeY(currentPos.y), (int) Math.floor(currentPos.z)),
                 currentIndex > 0 && currentIndex <= path.size() ? path.get(currentIndex - 1) : null,
