@@ -98,7 +98,16 @@ final class LowAltitudeFlightPlan {
     /** Static travel prepares launch controls when it can, but may still deploy without them. */
     static PlanFuture travel(World world, PhysicsState state, Vector3d destination,
             MovementParameters parameters, boolean gliding, HazardRecovery.Context context) {
-        return submit(world, state, destination, parameters, gliding, false, false, context, null, false, true);
+        return travel(world, state, destination, parameters, gliding, context, false);
+    }
+
+    /** As {@link #travel}; {@code requireLaunchControl} rejects a deployment without complete
+     * launch controls (for a retry after such a deployment already came straight back down). */
+    static PlanFuture travel(World world, PhysicsState state, Vector3d destination,
+            MovementParameters parameters, boolean gliding, HazardRecovery.Context context,
+            boolean requireLaunchControl) {
+        return submit(world, state, destination, parameters, gliding, false, false, context, null,
+                requireLaunchControl, true);
     }
 
     private static PlanFuture submit(World world, PhysicsState state, Vector3d destination,

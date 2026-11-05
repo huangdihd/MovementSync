@@ -64,6 +64,8 @@ public final class TravelMovement extends Movement {
     /** A takeoff that came straight back down can simply be tried again, a bounded number of times. */
     private static final int MAX_TAKEOFF_RETRIES = 2;
     private int takeoffRetries;
+    /** The current preparation retries a takeoff from where the last one came straight down. */
+    private boolean retryingTakeoff;
     private boolean relaunchSettling;
     private int relaunchSettleTicks;
     /** Where flight was last attempted or rejected; a stalled walk retries only from elsewhere. */
@@ -423,7 +425,13 @@ public final class TravelMovement extends Movement {
         }
         if (relaunchSettling) {
             holdForPlanning(movementSync);
-            if ((movementSync.onGround.get() || movementSync.isGliding())
+            // A body that touched down and slid off its ledge is falling, not gliding: a launch
+            // proof made in the air fails at once and would spend the next relaunch too.
+            boolean falling = !movementSync.onGround.get() && !movementSync.isGliding()
+                    && movementSync.velocity.get().y < 0
+                    && !xin.bbtt.pathfinding.EnvironmentalTraversal.inWater(movementSync.getWorld(), movementSync.position.get())
+                    && !xin.bbtt.pathfinding.EnvironmentalTraversal.climbing(movementSync.getWorld(), movementSync.position.get());
+            if (falling || (movementSync.onGround.get() || movementSync.isGliding())
                     && !GroundedFlightStop.stopped(movementSync)) {
                 if (++relaunchSettleTicks > 100)
                     abortTravel(movementSync, "flight leg failed before destination arrival");
@@ -554,7 +562,10 @@ public final class TravelMovement extends Movement {
                     new xin.bbtt.physics.PhysicsState(sync.position.get(), sync.velocity.get(), sync.onGround.get(), sync.fallDistance.get()),
                     new Vector3d(goal.x + .5, goal.y, goal.z + .5), sync.getMovementParameters(), sync.isGliding(),
                     new xin.bbtt.physics.HazardRecovery.Context(sync.inventoryManager.getHotbarFireworkFlightDurations(),
-                            0, sync.hasAttachedFirework(), sync.getLandingMemory()));
+                            0, sync.hasAttachedFirework(), sync.getLandingMemory()),
+                    // A retried takeoff must not repeat a deployment without launch controls:
+                    // without them it rejects here and the relocation search looks for a launch.
+                    retryingTakeoff);
             return true;
         }
         if (!lowPlan.isDone()) return true;
@@ -742,6 +753,7 @@ public final class TravelMovement extends Movement {
         MovementSync.getLogger().info("Travel: takeoff failed at {}; retrying the launch ({}/{})",
                 now, takeoffRetries, MAX_TAKEOFF_RETRIES);
         restartFlightPreparation(sync);
+        retryingTakeoff = true;
         relaunches--; // A retried takeoff is not a relaunch from a new landing.
         return true;
     }
@@ -780,6 +792,7 @@ public final class TravelMovement extends Movement {
 
     private void restartFlightPreparation(MovementSync sync) {
         relaunches++;
+        retryingTakeoff = false;
         lastLaunchAttempt = new Vector3d(sync.position.get());
         stage = Stage.PREPARE;
         routeSelected = false;
