@@ -506,7 +506,10 @@ public final class FlightControlAdmission {
         appliedThisTick = false;
         // Once a checked low/slow rescue owns the body, do not first accept a prefix
         // (or its action callback) that this same boundary would immediately suppress.
-        if (fallbackActive) {
+        // An unpowered body stalled just above a hazard cannot glide clear: a local solver's
+        // prefix there is a short preview of the sink, so the checked rescue is tried before it.
+        // A directly owned envelope keeps its authority.
+        if (fallbackActive || mode == Mode.LOCAL_SOLVER && stalledOverHazard(sync)) {
             hardFallback(sync);
             if (fallbackActive) return;
         }
@@ -518,6 +521,18 @@ public final class FlightControlAdmission {
     }
 
     private boolean appliedThisTick;
+    /** Height over a hazardous surface and horizontal speed below which a glide is a stall. */
+    private static final double STALL_HAZARD_HEIGHT = 5, STALL_HORIZONTAL_SPEED = .3;
+
+    private static boolean stalledOverHazard(MovementSync sync) {
+        if (!sync.isGliding() || sync.onGround.get() || sync.hasAttachedFirework()) return false;
+        var state = snapshot(sync).state();
+        var velocity = state.velocity();
+        if (!velocity.isFinite() || velocity.y >= 0
+                || Math.hypot(velocity.x, velocity.z) >= STALL_HORIZONTAL_SPEED) return false;
+        var hazard = fallbackHazard(sync, state);
+        return hazard.status() == Observation.HAZARD && hazard.height() < STALL_HAZARD_HEIGHT;
+    }
 
     private void consumeOwned(MovementSync sync) {
         if (!sync.isGliding()) {
