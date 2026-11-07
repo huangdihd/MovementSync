@@ -695,9 +695,9 @@ public final class FlightControlAdmission {
     private float fallbackPitch = FALLBACK_CLIMB_PITCH;
     private boolean fallbackRequested;
     private static final float FALLBACK_CLIMB_PITCH = -55f;
-    /** Alternative powered escapes, nearest the held heading first, steepest first. */
+    /** Alternative escapes, nearest the held heading first, steepest first. */
     private static final float[] FALLBACK_ESCAPE_YAW_OFFSETS = {0, 30, -30, 60, -60, 90, -90, 135, -135, 180};
-    private static final float[] FALLBACK_ESCAPE_PITCHES = {-55f, -30f, -15f};
+    private static final float[] FALLBACK_ESCAPE_PITCHES = {-55f, -30f, -15f, 0f};
     private boolean fallbackActive;
     /**
      * Admitted, revalidated navigation control flown on consecutive committed ticks since the
@@ -804,26 +804,29 @@ public final class FlightControlAdmission {
         }
         float[] attitude = {fallbackYaw, fallbackPitch};
         SweepStatus[] checked = {SweepStatus.BLOCKED, SweepStatus.BLOCKED};
-        boolean rocketReady = !fallbackRequested && !sync.hasAttachedFirework() && sync.fireworkRequestReady()
-                && sync.countHotbarFireworks() > 0;
+        boolean detachedRocket = !sync.hasAttachedFirework() && sync.countHotbarFireworks() > 0;
+        boolean rocketReady = detachedRocket && !fallbackRequested && sync.fireworkRequestReady();
         sync.getWorld().readTerrain(() -> {
             // Metadata may expire or arrive after this physical snapshot. Both futures
-            // must be safe before fallback may steer or request another rocket.
+            // must be safe before fallback may request another rocket.
             checked[0] = fallbackSweep(sync, state, attitude[0], attitude[1], false);
             checked[1] = checked[0] == SweepStatus.SAFE
                     ? fallbackSweep(sync, state, attitude[0], attitude[1], true) : checked[0];
-            // A roof or wall over the held climb is not the only way out: while a rocket is
-            // still available, take the first other heading/pitch whose both futures are safe.
-            if (checked[1] != SweepStatus.SAFE && checked[0] != SweepStatus.UNKNOWN && rocketReady) {
+            // A cooling or requested rocket cannot power the next tick, so only a blocked
+            // unpowered future justifies changing attitude. A ready rocket checks both futures.
+            boolean escapeNeeded = checked[0] == SweepStatus.BLOCKED
+                    || rocketReady && checked[0] == SweepStatus.SAFE && checked[1] != SweepStatus.SAFE;
+            if (escapeNeeded && detachedRocket) {
                 for (float offset : FALLBACK_ESCAPE_YAW_OFFSETS) {
                     for (float pitch : FALLBACK_ESCAPE_PITCHES) {
                         float yaw = fallbackYaw + offset;
-                        if (offset == 0 && pitch == attitude[1]) continue;
+                        if (offset == 0 && pitch == attitude[1] || rocketReady && pitch == 0f) continue;
                         if (fallbackSweep(sync, state, yaw, pitch, false) != SweepStatus.SAFE
-                                || fallbackSweep(sync, state, yaw, pitch, true) != SweepStatus.SAFE) continue;
+                                || rocketReady && fallbackSweep(sync, state, yaw, pitch, true) != SweepStatus.SAFE) continue;
                         attitude[0] = yaw;
                         attitude[1] = pitch;
-                        checked[0] = checked[1] = SweepStatus.SAFE;
+                        checked[0] = SweepStatus.SAFE;
+                        checked[1] = rocketReady ? SweepStatus.SAFE : SweepStatus.BLOCKED;
                         return true;
                     }
                 }
