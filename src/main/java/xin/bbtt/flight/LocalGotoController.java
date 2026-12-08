@@ -173,25 +173,47 @@ public final class LocalGotoController implements AutoCloseable {
     public boolean publishLaunch(MovementSync sync, Object owner, FlightControlAdmission.Source source,
             PreparedLaunch launch, WaypointFlightTarget route, Vector3d goal,
             HazardRecovery.Context resources, Runnable accepted) {
-        if (launch == null || !launch.matches(resources) || !sync.fireworkRequestReady()) return false;
+        if (launch == null || !launch.matches(resources) || !sync.fireworkRequestReady()) {
+            if (Boolean.getBoolean("traceAdmission"))
+                System.err.println("LAUNCH_GATE fail=pre launch=" + (launch != null)
+                        + " matches=" + (launch != null && launch.matches(resources))
+                        + " ready=" + sync.fireworkRequestReady());
+            return false;
+        }
         World world = sync.getWorld();
         MovementParameters movement = sync.getMovementParameters();
         var corridor = route.corridorSnapshot();
         long revision;
         synchronized (sync) {
-            if (closed || !current(sync, source) || !sync.isGliding() || source.state().onGround()) return false;
+            if (closed || !current(sync, source) || !sync.isGliding() || source.state().onGround()) {
+                if (Boolean.getBoolean("traceAdmission"))
+                    System.err.println("LAUNCH_GATE fail=state closed=" + closed
+                            + " current=" + current(sync, source) + " gliding=" + sync.isGliding()
+                            + " onGround=" + source.state().onGround());
+                return false;
+            }
             revision = observeRoute(corridor);
         }
         PreparedEpisode episode;
         if (launch.window) {
             episode = windowLaunchEpisode(world, movement, source.state(), launch.controls.get(0), corridor,
                     goal, resources);
-            if (episode == null) return false;
+            if (episode == null) {
+                if (Boolean.getBoolean("traceAdmission"))
+                    System.err.println("LAUNCH_GATE fail=window state=" + source.state());
+                return false;
+            }
         } else {
             episode = rocketEpisode(world, movement, source.state(), launch.controls, launch.lifetime);
             var proof = rocketTransitionProof(world, movement, source.state(), episode.prefix(), episode.reserve(),
                     episode.bridge(), goal, resources, corridor);
-            if (proof == null || !launchEntryPermitted(world, movement, source.state(), resources, proof)) return false;
+            boolean entry = proof != null && launchEntryPermitted(world, movement, source.state(), resources, proof);
+            if (!entry) {
+                if (Boolean.getBoolean("traceAdmission"))
+                    System.err.println("LAUNCH_GATE fail=" + (proof == null ? "proof" : "entry")
+                            + " state=" + source.state() + " first=" + launch.controls.get(0));
+                return false;
+            }
         }
         synchronized (sync) {
             if (closed || routeRevision != revision || sync.getWorld() != world || !current(sync, source)
@@ -200,7 +222,11 @@ public final class LocalGotoController implements AutoCloseable {
                     || !java.util.Arrays.equals(resources.rocketFlightDurations(),
                             sync.inventoryManager.getHotbarFireworkFlightDurations())
                     || !sync.registerForwardFlightEmergency(owner, source,
-                            launch.controls.get(0).yaw(), corridor)) return false;
+                            launch.controls.get(0).yaw(), corridor)) {
+                if (Boolean.getBoolean("traceAdmission"))
+                    System.err.println("LAUNCH_GATE fail=post tick=" + sync.physicsTickVersion());
+                return false;
+            }
             var first = launch.controls.get(0);
             return sync.publishFlightPrefix(owner, source, episode.prefix(), episode.reserve(), episode.bridge(),
                     corridor, () -> {
@@ -438,7 +464,8 @@ public final class LocalGotoController implements AutoCloseable {
                     // A constant-control horizon is a search seed, not the safety proof
                     // for a maneuvering episode. Pursuit may need to turn or climb before
                     // that seed's horizon ends; the complete lifetime proof decides safety.
-                    if (preferPowered(powered.prefix().size(), powered.score(), unpowered)
+                    if (pursuitNeedsSpeed(source.state(), tracking)
+                            || preferPowered(powered.prefix().size(), powered.score(), unpowered)
                             || tracking != null && (powered.score() > unpowered.score()
                                     || pursuitCoastNeedsRenewal(world, movement, source.state(), unpowered,
                                             resources, goal, controlCorridor, validateRequest))
@@ -635,141 +662,163 @@ public final class LocalGotoController implements AutoCloseable {
                 if (prefix.isEmpty()) status = Status.UNPROVEN;
             }
         }
+        List<ElytraFlightController.Decision> rocketControls = null;
+        Float rocketHandOverYaw = null;
         if (!prefix.isEmpty() && rocket && rocketTransitionProof != null) {
-            var liveSource = FlightControlAdmission.snapshot(sync);
-            if (liveSource.tick() > source.tick()) {
-                // Admission replays every lifetime branch from the live body inside the
-                // published witness. A source-time witness is already behind that body, so
-                // re-prove the same fixed controls from it; no search, and no gate skipped.
-                // A takeoff seconds above support has no ticks to spare for a stale proof.
-                var controls = new ArrayList<ElytraFlightController.Decision>(
-                        prefix.size() + reserve.size() + bridge.size());
-                prefix.forEach(step -> controls.add(step.control()));
-                reserve.forEach(step -> controls.add(step.control()));
-                bridge.forEach(step -> controls.add(step.control()));
-                var liveResources = resources.afterTicks((int) (liveSource.tick() - source.tick()), false);
-                // A hand-over is proved from the observed-rejection state, which moves with the body.
-                Float handOverYaw = rejectionHandOver.isEmpty() ? null : rejectionHandOver.get(0).control().yaw();
-                var liveEpisode = rocketEpisode(world, movement, liveSource.state(), controls,
-                        FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]),
-                        rocketCorridor, strictReturnFallMargin, validateRequest, handOverYaw);
-                var liveProof = rocketTransitionProof(world, movement, liveSource.state(),
-                        liveEpisode.prefix(), liveEpisode.reserve(), liveEpisode.bridge(), goal,
-                        liveResources, rocketCorridor, strictReturnFallMargin, validateRequest,
-                        liveEpisode.rejectionHandOver());
-                if (liveProof == null) {
+            var controls = new ArrayList<ElytraFlightController.Decision>(
+                    prefix.size() + reserve.size() + bridge.size());
+            prefix.forEach(step -> controls.add(step.control()));
+            reserve.forEach(step -> controls.add(step.control()));
+            bridge.forEach(step -> controls.add(step.control()));
+            rocketControls = controls;
+            rocketHandOverYaw = rejectionHandOver.isEmpty() ? null : rejectionHandOver.get(0).control().yaw();
+        }
+        for (int rocketRebaseAttempt = 0; rocketRebaseAttempt < 2; rocketRebaseAttempt++) {
+            if (!prefix.isEmpty() && rocket && rocketTransitionProof != null && rocketControls != null) {
+                var liveSource = FlightControlAdmission.snapshot(sync);
+                if (liveSource.tick() > source.tick()) {
+                    // Admission replays every lifetime branch from the live body inside the
+                    // published witness. A source-time witness is already behind that body, so
+                    // re-prove the same fixed controls from it; no search, and no gate skipped.
+                    // A takeoff seconds above support has no ticks to spare for a stale proof.
+                    var liveResources = resources.afterTicks((int) (liveSource.tick() - source.tick()), false);
+                    var liveEpisode = rocketEpisode(world, movement, liveSource.state(), rocketControls,
+                            FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]),
+                            rocketCorridor, strictReturnFallMargin, validateRequest, rocketHandOverYaw);
+                    var liveProof = rocketTransitionProof(world, movement, liveSource.state(),
+                            liveEpisode.prefix(), liveEpisode.reserve(), liveEpisode.bridge(), goal,
+                            liveResources, rocketCorridor, strictReturnFallMargin, validateRequest,
+                            liveEpisode.rejectionHandOver());
+                    if (liveProof == null) {
+                        prefix = List.of();
+                        reserve = List.of();
+                        bridge = List.of();
+                        rocket = false;
+                        rocketTransitionProof = null;
+                        status = Status.UNPROVEN;
+                    } else {
+                        prefix = liveEpisode.prefix();
+                        reserve = liveEpisode.reserve();
+                        bridge = liveEpisode.bridge();
+                        episodeEnd = liveEpisode.end();
+                        rejectionHandOver = liveEpisode.rejectionHandOver();
+                        rocketTransitionProof = liveProof;
+                        publicationSource = liveSource;
+                        publicationResources = liveResources;
+                    }
+                }
+            }
+            if (!prefix.isEmpty()) {
+                boolean permitted;
+                DangerousEntry rejectedEntry = null;
+                var entryScan = new DangerousEntryScan(world);
+                if (attachmentExpiryProof != null) {
+                    permitted = attachmentExpiryProof.branches().stream()
+                            .map(branch -> entryScan.firstEntry(branch.states())).distinct()
+                            .allMatch(entry -> permitsDangerousEntry(world, source.state(), entry,
+                                    movement, resources, allowExposedProgress, knownReturn, false));
+                } else if (rocketTransitionProof != null) {
+                    var entrySource = publicationSource;
+                    var entryResources = publicationResources;
+                    permitted = rocketTransitionProof.branches().stream()
+                            .map(branch -> entryScan.firstEntry(branch.states())).distinct()
+                            .allMatch(entry -> permitsDangerousEntry(world, entrySource.state(), entry,
+                                    movement, entryResources, allowExposedProgress, knownReturn, true));
+                } else if (windowRocket || attachedWindow) {
+                    permitted = windowEntryPermitted(world, movement, publicationSource.state(), prefix, reserve,
+                            episodeEnd, publicationResources, allowExposedProgress, knownReturn, windowRocket);
+                } else {
+                    rejectedEntry = firstDangerousEntry(world, movement, publicationSource.state(), prefix, reserve,
+                            episodeEnd);
+                    permitted = permitsDangerousEntry(world, publicationSource.state(), rejectedEntry,
+                            movement, publicationResources, allowExposedProgress, knownReturn, false);
+                }
+                if (!permitted) {
                     prefix = List.of();
                     reserve = List.of();
                     bridge = List.of();
                     rocket = false;
-                    rocketTransitionProof = null;
                     status = Status.UNPROVEN;
-                } else {
-                    prefix = liveEpisode.prefix();
-                    reserve = liveEpisode.reserve();
-                    bridge = liveEpisode.bridge();
-                    episodeEnd = liveEpisode.end();
-                    rejectionHandOver = liveEpisode.rejectionHandOver();
-                    rocketTransitionProof = liveProof;
-                    publicationSource = liveSource;
-                    publicationResources = liveResources;
                 }
             }
-        }
-        if (!prefix.isEmpty()) {
-            boolean permitted;
-            DangerousEntry rejectedEntry = null;
-            var entryScan = new DangerousEntryScan(world);
-            if (attachmentExpiryProof != null) {
-                permitted = attachmentExpiryProof.branches().stream()
-                        .map(branch -> entryScan.firstEntry(branch.states())).distinct()
-                        .allMatch(entry -> permitsDangerousEntry(world, source.state(), entry,
-                                movement, resources, allowExposedProgress, knownReturn, false));
-            } else if (rocketTransitionProof != null) {
-                var entrySource = publicationSource;
-                var entryResources = publicationResources;
-                permitted = rocketTransitionProof.branches().stream()
-                        .map(branch -> entryScan.firstEntry(branch.states())).distinct()
-                        .allMatch(entry -> permitsDangerousEntry(world, entrySource.state(), entry,
-                                movement, entryResources, allowExposedProgress, knownReturn, true));
-            } else if (windowRocket || attachedWindow) {
-                permitted = windowEntryPermitted(world, movement, publicationSource.state(), prefix, reserve,
-                        episodeEnd, publicationResources, allowExposedProgress, knownReturn, windowRocket);
-            } else {
-                rejectedEntry = firstDangerousEntry(world, movement, publicationSource.state(), prefix, reserve,
-                        episodeEnd);
-                permitted = permitsDangerousEntry(world, publicationSource.state(), rejectedEntry,
-                        movement, publicationResources, allowExposedProgress, knownReturn, false);
-            }
-            if (!permitted) {
-                prefix = List.of();
-                reserve = List.of();
-                bridge = List.of();
-                rocket = false;
-                status = Status.UNPROVEN;
-            }
-        }
-        synchronized (sync) {
-            expectedLatencyTicks = (int) Math.max(0, Math.min(8, sync.physicsTickVersion() - source.tick()));
-            boolean controllerOpen = !closed;
-            boolean routeCurrent = routeRevision == requestRouteRevision;
-            boolean worldCurrent = sync.getWorld() == world;
-            boolean sourceCurrent = current(sync, source);
-            boolean emergencyCurrent = controllerOpen && routeCurrent && worldCurrent && sourceCurrent
-                    && sync.refineForwardFlightEmergency(owner, source, forward, route);
-            if (Boolean.getBoolean("traceAdmission"))
-                System.err.println("WORKER_PHASE source=" + source.tick() + " live=" + sync.physicsTickVersion()
-                        + " position=" + source.state().position() + " elapsed=" + (System.nanoTime() - traceStarted) / 1000000
-                        + " routeCurrent=" + routeCurrent + " sourceCurrent=" + sourceCurrent
-                        + " emergency=" + emergencyCurrent + " status=" + status + " rocket=" + rocket
-                        + " unpowered=" + (unpowered == null ? null : unpowered.prefix().size() + "/" + unpowered.score())
-                        + " powered=" + (powered == null ? null : powered.prefix().size() + "/" + powered.score())
-                        + " selected=" + (prefix.isEmpty() ? null : prefix.get(0).control())
-                        + " strict=" + strictReturnFallMargin);
-            if (closed || !routeCurrent || !worldCurrent || !sourceCurrent || !emergencyCurrent) return;
-            if (publicationSource != source && (sync.hasAttachedFirework()
-                    || !sync.rebaseForwardFlightEmergency(owner, source, publicationSource, route))) return;
-            if (!prefix.isEmpty()) {
-                var selected = prefix.get(0).control();
-                // Use the admitted heading for the use-item packet, including return turns.
-                // Keep planner geometry aligned with the emergency capability. Rejected rocket
-                // requests are re-proved from live state instead of replacing this route.
-                WaypointFlightTarget admissionRoute = route;
-                if (arrivalApproach && !rocket) {
-                    admissionRoute = attachmentExpiryProof == null
-                            ? executionCorridor(world, movement, prefix, reserve,
-                                    bridge, false, goal, terminalArrival)
-                            : attachmentExpiryProof.corridor();
-                } else if (controlCorridor == null) {
-                    if (rocketTransitionProof != null)
-                        admissionRoute = rocketTransitionProof.corridor();
-                    else if (attachmentExpiryProof != null)
-                        admissionRoute = attachmentExpiryProof.corridor();
-                    else if (tracking != null)
-                        admissionRoute = executionCorridor(world, movement, prefix, reserve,
-                                bridge, false, goal, false);
+            boolean retryRocketRebase = false;
+            synchronized (sync) {
+                expectedLatencyTicks = (int) Math.max(0, Math.min(8, sync.physicsTickVersion() - source.tick()));
+                boolean controllerOpen = !closed;
+                boolean routeCurrent = routeRevision == requestRouteRevision;
+                boolean worldCurrent = sync.getWorld() == world;
+                boolean sourceCurrent = current(sync, source);
+                boolean emergencyCurrent = controllerOpen && routeCurrent && worldCurrent && sourceCurrent
+                        && sync.refineForwardFlightEmergency(owner, source, forward, route);
+                if (Boolean.getBoolean("traceAdmission"))
+                    System.err.println("WORKER_PHASE source=" + source.tick() + " live=" + sync.physicsTickVersion()
+                            + " position=" + source.state().position() + " elapsed=" + (System.nanoTime() - traceStarted) / 1000000
+                            + " routeCurrent=" + routeCurrent + " sourceCurrent=" + sourceCurrent
+                            + " emergency=" + emergencyCurrent + " status=" + status + " rocket=" + rocket
+                            + " unpowered=" + (unpowered == null ? null : unpowered.prefix().size() + "/" + unpowered.score())
+                            + " powered=" + (powered == null ? null : powered.prefix().size() + "/" + powered.score())
+                            + " selected=" + (prefix.isEmpty() ? null : prefix.get(0).control())
+                            + " strict=" + strictReturnFallMargin);
+                if (closed || !routeCurrent || !worldCurrent || !sourceCurrent || !emergencyCurrent) return;
+                if (publicationSource != source) {
+                    if (sync.hasAttachedFirework()) return;
+                    if (!sync.rebaseForwardFlightEmergency(owner, source, publicationSource, route)) {
+                        // A rocket transition proof spans dozens of lifetime branches and can cross
+                        // one 50 ms tick boundary; retry once from the fresh live tick edge.
+                        if (rocket && rocketRebaseAttempt == 0 && !prefix.isEmpty()
+                                && sync.physicsTickVersion() > publicationSource.tick()) {
+                            retryRocketRebase = true;
+                        } else {
+                            return;
+                        }
+                    }
                 }
-                boolean admissionRequiresAirborne = rocket || !terminalArrival
-                        && (requireAirborne || arrivalApproach);
-                var rocketLifetime = rocket && !windowRocket
-                        ? FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]) : null;
-                sync.publishFlightPrefix(owner, publicationSource, prefix, reserve, bridge,
-                        admissionRoute, route, rocket ? () -> {
-                    sync.setYawToward(selected.yaw());
-                    sync.pitch.set(selected.pitch());
-                    accepted.run();
-                } : () -> {}, admissionRequiresAirborne, rocketLifetime, strictReturnFallMargin,
-                        rocket ? rejectionHandOver : List.of());
+                if (!retryRocketRebase) {
+                    if (!prefix.isEmpty()) {
+                        var selected = prefix.get(0).control();
+                        // Use the admitted heading for the use-item packet, including return turns.
+                        // Keep planner geometry aligned with the emergency capability. Rejected rocket
+                        // requests are re-proved from live state instead of replacing this route.
+                        WaypointFlightTarget admissionRoute = route;
+                        if (arrivalApproach && !rocket) {
+                            admissionRoute = attachmentExpiryProof == null
+                                    ? executionCorridor(world, movement, prefix, reserve,
+                                            bridge, false, goal, terminalArrival)
+                                    : attachmentExpiryProof.corridor();
+                        } else if (controlCorridor == null) {
+                            if (rocketTransitionProof != null)
+                                admissionRoute = rocketTransitionProof.corridor();
+                            else if (attachmentExpiryProof != null)
+                                admissionRoute = attachmentExpiryProof.corridor();
+                            else if (tracking != null)
+                                admissionRoute = executionCorridor(world, movement, prefix, reserve,
+                                        bridge, false, goal, false);
+                        }
+                        boolean admissionRequiresAirborne = rocket || !terminalArrival
+                                && (requireAirborne || arrivalApproach);
+                        var rocketLifetime = rocket && !windowRocket
+                                ? FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]) : null;
+                        sync.publishFlightPrefix(owner, publicationSource, prefix, reserve, bridge,
+                                admissionRoute, route, rocket ? () -> {
+                            sync.setYawToward(selected.yaw());
+                            sync.pitch.set(selected.pitch());
+                            accepted.run();
+                        } : () -> {}, admissionRequiresAirborne, rocketLifetime, strictReturnFallMargin,
+                                rocket ? rejectionHandOver : List.of());
+                    }
+                    if (sync.getFlightScopeRouter().isShadowEnabled()
+                            && (latest == null || source.tick() - latest.tick() >= 10 || status != latest.status()))
+                        MovementSync.getLogger().info("Local goto tick={} status={} prefix={} rocket={} noVisibleAim={} unpoweredRejects={} poweredRejects={} maneuver={}",
+                                source.tick(), status, prefix.size(), rocket, lookahead.isEmpty(),
+                                unpowered == null ? null : unpowered.rejections(), powered == null ? null : powered.rejections(),
+                                !prefix.isEmpty() && prefix.get(0).control().phase() == ElytraFlightController.Phase.LANDING
+                                        ? "BOUNDED_GOAL_ARRIVAL" : "FORWARD_ROUTE");
+                    latest = new Result(source.tick(), source.generation(), source.epoch(), status,
+                            prefix.size(), reserve.size(), rocket, workerRoute.cursor(), unpowered, powered);
+                    return;
+                }
             }
-            if (sync.getFlightScopeRouter().isShadowEnabled()
-                    && (latest == null || source.tick() - latest.tick() >= 10 || status != latest.status()))
-                MovementSync.getLogger().info("Local goto tick={} status={} prefix={} rocket={} noVisibleAim={} unpoweredRejects={} poweredRejects={} maneuver={}",
-                        source.tick(), status, prefix.size(), rocket, lookahead.isEmpty(),
-                        unpowered == null ? null : unpowered.rejections(), powered == null ? null : powered.rejections(),
-                        !prefix.isEmpty() && prefix.get(0).control().phase() == ElytraFlightController.Phase.LANDING
-                                ? "BOUNDED_GOAL_ARRIVAL" : "FORWARD_ROUTE");
-            latest = new Result(source.tick(), source.generation(), source.epoch(), status,
-                    prefix.size(), reserve.size(), rocket, workerRoute.cursor(), unpowered, powered);
+            validateRequest.run();
         }
     }
 
@@ -2066,6 +2115,12 @@ public final class LocalGotoController implements AutoCloseable {
             }
         }
         return best;
+    }
+
+    static boolean pursuitNeedsSpeed(PhysicsState state, LocalLookaheadSolver.MovingTarget tracking) {
+        if (tracking == null) return false;
+        return Math.hypot(state.velocity().x, state.velocity().z)
+                < Math.hypot(tracking.velocity().x, tracking.velocity().z) + .2;
     }
 
     static boolean preferPowered(int dualBranchTicks, double poweredScore,

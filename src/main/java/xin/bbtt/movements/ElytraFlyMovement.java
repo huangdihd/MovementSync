@@ -324,9 +324,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     && target instanceof xin.bbtt.physics.EntityFlightTarget) {
                 var state = new PhysicsState(movementSync.position.get(), movementSync.velocity.get(),
                         true, movementSync.fallDistance.get());
-                var aim = new xin.bbtt.physics.LocalLookaheadSolver.MovingTarget(
-                        xin.bbtt.physics.WaypointFlightTarget.pursuitAim(target, state), target.velocity())
-                        .predict(PURSUIT_PREDICTION_TICKS);
+                var aim = launchAim(target, state);
                 pendingLaunch = LowAltitudeFlightPlan.launchControls(movementSync.getWorld(), state, aim,
                         movementSync.getMovementParameters(), recoveryContext(movementSync));
                 pendingLaunchAirborneTicks = 0;
@@ -788,16 +786,16 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             if (preparedLaunch != null) {
                 var launch = preparedLaunch;
                 preparedLaunch = null;
-                boolean eligible = (localFollow || staticTravel())
-                        && (directLaunch || !lowPursuitRouteStale && route == lowRoute)
-                        && equipmentAction != xin.bbtt.inventory.InventoryManager.ElytraAction.WAITING;
+                if (!directLaunch && localFollow && lowRoute != null) launchRoute = lowRoute;
+                boolean eligible = preparedLaunchEligible(localFollow, staticTravel(), directLaunch,
+                        lowRoute != null, lowPursuitRouteStale, route == lowRoute, equipmentAction);
                 boolean published = eligible && localGoto.publishLaunch(movementSync, this, controlSource, launch,
                         launchRoute, goal, resources, () -> lifecycle.execute(movementSync,
                                 new ElytraFlightController.Decision(movementSync.yaw.get(),
                                         movementSync.pitch.get(), true,
                                         ElytraFlightController.Phase.CRUISE), equipmentAction));
                 MovementSync.getLogger().info("Prepared launch: tick={} direct={} eligible={} published={} routeStale={} sameRoute={} equipment={}",
-                        controlSource.tick(), directLaunch, eligible, published, lowPursuitRouteStale, route == lowRoute, equipmentAction);
+                        controlSource.tick(), directLaunch, eligible, published, lowPursuitRouteStale, launchRoute == lowRoute, equipmentAction);
                 if (published) return;
             }
             movementSync.registerForwardFlightEmergency(this, controlSource, heading, route);
@@ -1406,13 +1404,44 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                 ? selected : localPursuitDecision(context, liveAim, configuration);
     }
 
+    /** Ground launch corridor aim for a moving target: keepDistance must not pull
+     * an early low-EMA velocity estimate behind the standing bot and reverse launch yaw. */
+    static Vector3d launchAim(xin.bbtt.physics.FlightTarget target, PhysicsState state) {
+        var aim = new xin.bbtt.physics.LocalLookaheadSolver.MovingTarget(
+                xin.bbtt.physics.WaypointFlightTarget.pursuitAim(target, state), target.velocity())
+                .predict(PURSUIT_PREDICTION_TICKS);
+        var velocity = target.velocity();
+        double speed = Math.hypot(velocity.x, velocity.z);
+        if (speed > 0) {
+            var toTarget = new Vector3d(target.position()).sub(state.position());
+            var toAim = new Vector3d(aim).sub(state.position());
+            if (toAim.x * velocity.x + toAim.z * velocity.z <= 0
+                    || Math.hypot(toAim.x, toAim.z) < Math.hypot(toTarget.x, toTarget.z) + 12) {
+                double forward = Math.max(24, PURSUIT_PREDICTION_TICKS * speed);
+                return new Vector3d(target.position()).add(
+                        velocity.x / speed * forward,
+                        velocity.y * PURSUIT_PREDICTION_TICKS,
+                        velocity.z / speed * forward);
+            }
+        }
+        return aim;
+    }
+
+    static boolean preparedLaunchEligible(boolean localFollow, boolean staticTravel, boolean directLaunch,
+            boolean hasLowRoute, boolean lowPursuitRouteStale, boolean sameRoute,
+            xin.bbtt.inventory.InventoryManager.ElytraAction equipmentAction) {
+        return (localFollow || staticTravel)
+                && (directLaunch || localFollow && hasLowRoute || !lowPursuitRouteStale && sameRoute)
+                && equipmentAction != xin.bbtt.inventory.InventoryManager.ElytraAction.WAITING;
+    }
+
     /** Publish only when the current physical lease cannot cover another planning turn. */
     private void publishPursuitBridge(MovementSync sync,
             xin.bbtt.physics.FlightControlAdmission.Source source, PhysicsState state) {
         var ownership = sync.flightControlOwnership();
         // Prepare the handoff while the fixed reserve still has maneuvering room.
         // Waiting for its last tick can make every airborne continuation impossible.
-        if (ownership.active() && ownership.remainingExecutableTicks() > PURSUIT_BRIDGE_RESERVE_TICKS) return;
+        if (ownership.active() && ownership.remainingExecutableTicks() > PURSUIT_BRIDGE_PROOF_TICKS) return;
         var context = extendedContext(sync, state, inventorySnapshot(sync), false);
         var aim = xin.bbtt.physics.WaypointFlightTarget.pursuitAim(target, state);
         var decision = localPursuitDecision(context, aim, flightConfiguration, false);
@@ -1456,8 +1485,10 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
                     double desiredAltitude = liveAim.y + 4;
                     double horizontalDistance = Math.hypot(end.position().x - liveAim.x,
                             end.position().z - liveAim.z);
+                    double sinkingCost = context.state().position().y < desiredAltitude
+                            ? Math.max(0, -end.velocity().y) * 25 : 0;
                     double cost = Math.hypot(horizontalDistance, end.position().y - desiredAltitude)
-                            + (rocket ? 2 : 0) + Math.abs(pitch - context.pitch()) * .002;
+                            + sinkingCost + (rocket ? 2 : 0) + Math.abs(pitch - context.pitch()) * .002;
                     if (cost < bestCost) { bestCost = cost; best = candidate; }
                 }
             }
@@ -1496,7 +1527,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             }
         }
         return new AirbornePursuitProof(nominalSteps,
-                xin.bbtt.physics.WaypointFlightTarget.executionWitness(paths, context.target(), false),
+                xin.bbtt.physics.WaypointFlightTarget.pursuitExecutionWitness(paths, context.target()),
                 nominalEnd);
     }
 

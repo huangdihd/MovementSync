@@ -97,12 +97,16 @@ public final class WaypointFlightTarget implements FlightTarget {
         this.index = waypoints.size() > 1 ? 1 : 0;
     }
 
-    /** Immutable exact fixed-control trajectories. The epsilon only absorbs replay
-     * arithmetic; it is not a navigation or arrival tolerance. */
+    /** Immutable exact fixed-control trajectories. The epsilon only absorbs replay arithmetic. */
     public static WaypointFlightTarget executionWitness(List<List<Vector3d>> paths,
             Vector3d goal, boolean landing) {
         if (paths.isEmpty()) throw new IllegalArgumentException("Missing execution path");
         return new WaypointFlightTarget(paths.get(0), goal, landing, false, 0, null, paths);
+    }
+
+    /** Equivalent accumulated-yaw lookup rounding is not a pursuit-route deviation. */
+    public static WaypointFlightTarget pursuitExecutionWitness(List<List<Vector3d>> paths, Vector3d goal) {
+        return executionWitness(paths, goal, false).asPursuit();
     }
 
     public Vector3d goal() { return new Vector3d(goal); }
@@ -117,6 +121,7 @@ public final class WaypointFlightTarget implements FlightTarget {
         var snapshot = new WaypointFlightTarget(waypoints, goal, landing, partial, corridorRadius,
                 geometry, executionPaths);
         snapshot.index = index;
+        snapshot.pursuit = pursuit;
         return snapshot;
     }
 
@@ -169,7 +174,7 @@ public final class WaypointFlightTarget implements FlightTarget {
     }
 
     private boolean exactContains(Vector3d from, Vector3d to) {
-        final double epsilon = 1.0e-5;
+        final double epsilon = pursuit ? 1.0e-3 : 1.0e-5;
         for (var path : executionPaths) for (int i = 1; i < path.size(); i++)
             if (distance(from, path.get(i - 1), path.get(i)) <= epsilon
                     && distance(to, path.get(i - 1), path.get(i)) <= epsilon) return true;

@@ -52,6 +52,24 @@ class KnownReturnYawReplayTest {
         assertTrue(predicted.velocity().distance(executed.velocity()) > 1.0e-5);
     }
 
+    @Test void executionWitnessToleratesEquivalentAccumulatedYawArithmetic() {
+        var initial = liveState();
+        var delta = new Vector3d(ANCHOR).sub(initial.position());
+        float normalized = (float) Math.toDegrees(Math.atan2(-delta.x, delta.z));
+        float continuous = MovementSync.nearestEquivalentYaw(-1350.02197f, normalized);
+        var predicted = new GlidingPhysics(normalized, -30, true, PlayerInput.NONE, MovementParameters.DEFAULT)
+                .step(world, initial, PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+        var executed = new GlidingPhysics(continuous, -30, true, PlayerInput.NONE, MovementParameters.DEFAULT)
+                .step(world, initial, PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+        assertTrue(predicted.position().distance(executed.position()) > 1.0e-5);
+        assertTrue(predicted.position().distance(executed.position()) < 1.0e-3);
+        var witness = WaypointFlightTarget.pursuitExecutionWitness(java.util.List.of(
+                java.util.List.of(initial.position(), predicted.position())), predicted.position());
+        assertTrue(witness.contains(initial.position(), executed.position()));
+        assertFalse(witness.contains(new Vector3d(initial.position()).add(0, .01, 0), executed.position()),
+                "arithmetic tolerance is not a navigation tolerance");
+    }
+
     @ParameterizedTest
     @ValueSource(floats = {-1350.02197f, -3149.889f, 3689.978f})
     void accumulatedYawReplaysEveryProvenStateExactly(float initialYaw) {

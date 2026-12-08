@@ -87,7 +87,7 @@ public final class FollowMovement extends Movement {
         boolean needsFlight = target.gliding() || target.pursuitSpeed() > sprintSpeed;
         if (water || target.lost() || !needsFlight) cancelLowPlan();
         if (!flying && !water && lowPlanRetryTicks == 0 && (sync.isGliding() || needsFlight && !target.lost()
-                && sync.countHotbarFireworks() > 0
+                && sync.countHotbarFireworks() > 0 && sync.fireworkRequestReady()
                 && sync.getInventoryManager().canStartFlight(sync.position.get().distance(target.position())))) {
             var preparation = sync.getInventoryManager().prepareElytra(sync.onGround.get(), sync::queueBeforeMovement);
             if (sync.isGliding()) {
@@ -135,29 +135,39 @@ public final class FollowMovement extends Movement {
             }
         }
         if (!flying && target.lost()) { finishLost(); return; }
-        if (child == null && !flying && !walkingPlanAttempted) startWalking();
+        if (child == null && !flying && !walkingPlanAttempted
+                && (!needsFlight || lowPlanRetryTicks == 0 && sync.fireworkRequestReady())) startWalking();
         if (child == null) return;
         child.onTick();
         if (child.isFinished()) {
             child.onStop();
             child = null;
-            if (flying) lowPlanRetryTicks = 20;
+            if (flying) lowPlanRetryTicks = needsFlight ? 0 : 20;
             if (flying && (water || sync.onGround.get() && !sync.isGliding())) {
                 flying = false;
                 landing = false;
                 walkingPlanAttempted = false;
-                MovementSync.getLogger().info("Follow: landed; flying -> walking at {}", sync.position.get());
+                MovementSync.getLogger().info(needsFlight
+                        ? "Follow: early touchdown; waiting to resume flight at {}"
+                        : "Follow: landed; flying -> walking at {}", sync.position.get());
                 if (target.lost()) finishLost();
             } else if (flying && !water && !sync.onGround.get()) {
-                // A failed steering leg is not a touchdown. Retain an owner while
-                // airborne, then resume walking after its safe landing.
-                landing = true;
-                landingAnchor = target.position();
-                walkingPlanAttempted = false;
-                var recovery = new ElytraFlyMovement(target.position(), generation, Math.max(1, keepDistance))
-                        .forSafeLanding();
-                if (!TravelMovement.isOpen(sync.getWorld(), sync.position.get())) recovery.withLowAltitudeLanding();
-                replace(recovery);
+                if (needsFlight && !target.lost() && sync.countHotbarFireworks() > 0 && sync.fireworkRequestReady()
+                        && sync.getInventoryManager().canStartFlight(sync.position.get().distance(target.position()))) {
+                    flying = false;
+                    landing = false;
+                    walkingPlanAttempted = false;
+                    lowPlanRetryTicks = 0;
+                    MovementSync.getLogger().info("Follow: flight interrupted; retrying pursuit at {}", sync.position.get());
+                } else {
+                    landing = true;
+                    landingAnchor = target.position();
+                    walkingPlanAttempted = false;
+                    var recovery = new ElytraFlyMovement(target.position(), generation, Math.max(1, keepDistance))
+                            .forSafeLanding();
+                    if (!TravelMovement.isOpen(sync.getWorld(), sync.position.get())) recovery.withLowAltitudeLanding();
+                    replace(recovery);
+                }
             }
         }
     }
@@ -207,7 +217,7 @@ public final class FollowMovement extends Movement {
             landing = true;
             replace(flight);
         }
-        if (!flying && !water && lowPlanRetryTicks == 0 && sync.countHotbarFireworks() > 0
+        if (!flying && !water && lowPlanRetryTicks == 0 && sync.countHotbarFireworks() > 0 && sync.fireworkRequestReady()
                 && sync.getInventoryManager().canStartFlight(sync.position.get().distance(searchDestination()))) {
             var preparation = sync.getInventoryManager().prepareElytra(sync.onGround.get(), sync::queueBeforeMovement);
             if (preparation == xin.bbtt.inventory.InventoryManager.ElytraAction.READY) {

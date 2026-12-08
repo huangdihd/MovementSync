@@ -164,6 +164,37 @@ class LiveReserveRebaseTest extends ElytraCommandTestSupport {
         assertEquals(0, afterRebaseAndEntry.guaranteedBoostTicks());
     }
 
+    @Test void rocketLiveRebaseRetriesOnceWhenOneTickAdvancesDuringReproof() throws Exception {
+        var world = new TwoStageWorld();
+        Object owner = new Object();
+        inventory[36] = item("firework_rocket", 1);
+        movementSync.inventoryManager.setContainerItems(0, inventory);
+        var source = install(world, owner);
+        movementSync.velocity.set(new Vector3d(0, 0, .1));
+        source = FlightControlAdmission.snapshot(movementSync);
+        var route = route(source.state().position());
+        var resources = new HazardRecovery.Context(new int[] {1}, 0, false, null);
+        try (var controller = new LocalGotoController()) {
+            assertTrue(controller.request(movementSync, owner, source, route, GOAL, true, () -> {},
+                    new LocalLookaheadSolver.MovingTarget(GOAL, new Vector3d(0, 0, .8)),
+                    resources, false, false));
+            assertTrue(world.initialEntered.await(5, TimeUnit.SECONDS));
+            moveToLiveBody(4);
+            world.initialRelease.countDown();
+            assertTrue(world.liveEntered.await(5, TimeUnit.SECONDS), "must gate the first rocket live rebuild");
+            advance(1);
+            world.liveRelease.countDown();
+            assertTrue(controller.awaitIdle(5, TimeUnit.SECONDS));
+            var envelope = assertInstanceOf(FlightControlAdmission.Envelope.class, admissionField("pending"),
+                    "one tick boundary crossed during rocket re-proof should retry once and publish");
+            assertEquals(5, envelope.source().tick());
+            assertTrue(envelope.steps().get(0).control().firework());
+        } finally {
+            world.initialRelease.countDown();
+            world.liveRelease.countDown();
+        }
+    }
+
     private void start(LocalGotoController controller, Object owner, FlightControlAdmission.Source source,
             WaypointFlightTarget route) {
         assertTrue(controller.request(movementSync, owner, source, route, GOAL, false,

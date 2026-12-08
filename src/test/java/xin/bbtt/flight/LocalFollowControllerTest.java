@@ -12,6 +12,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Follow uses the real bounded route worker, never the goto arrival candidate set. */
 class LocalFollowControllerTest extends ElytraCommandTestSupport {
+    @Test void slowerPursuitRequestsPowerButMatchingSpeedDoesNotForceIt() {
+        var tracking = new LocalLookaheadSolver.MovingTarget(new Vector3d(), new Vector3d(.8, 0, 0));
+        assertTrue(LocalGotoController.pursuitNeedsSpeed(new PhysicsState(
+                new Vector3d(), new Vector3d(.7, 0, 0), false), tracking));
+        assertFalse(LocalGotoController.pursuitNeedsSpeed(new PhysicsState(
+                new Vector3d(), new Vector3d(1, 0, 0), false), tracking));
+        assertFalse(LocalGotoController.pursuitNeedsSpeed(new PhysicsState(
+                new Vector3d(), new Vector3d(), false), null));
+    }
+
     @Test void nearbyTrackingEndpointProducesAirborneCruisePrefix() throws Exception {
         var field = MovementSync.class.getDeclaredField("world");
         field.setAccessible(true);

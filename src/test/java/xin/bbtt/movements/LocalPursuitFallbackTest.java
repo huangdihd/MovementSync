@@ -83,6 +83,26 @@ final class LocalPursuitFallbackTest {
                 "a bridge already far above a ground target must descend, not climb farther");
     }
 
+    @Test void bridgeBelowAirborneOffsetImprovesVerticalSpeed() {
+        var configuration = new FlightContextBuilder().addStandard().build();
+        var initial = new PhysicsState(new Vector3d(-126.4, 64.7, 28.5),
+                new Vector3d(-.5, -.08, 0), false, 0, PlayerPose.GLIDING);
+        var aim = new Vector3d(-151, 66.5, 28.5);
+        var context = new FlightContext(new Terrain(), initial,
+                MovementParameters.DEFAULT, DamageParameters.NONE, 20,
+                aim, 90, -30, 0, false, 2, false, Map.of());
+
+        var decision = ElytraFlyMovement.localPursuitDecision(context, aim, configuration);
+
+        assertNotNull(decision);
+        assertFalse(decision.firework());
+        var end = ElytraFlyMovement.airbornePursuitPreview(context, decision, configuration);
+        assertNotNull(end);
+        assertTrue(end.velocity().y > initial.velocity().y,
+                () -> "a low bridge must improve vertical speed before horizontal pursuit: "
+                        + decision + " -> " + end);
+    }
+
     @Test void unknownFireWaterAndBlockedSweepsCannotBecomeLocalRoutes() {
         var config = new FlightContextBuilder().addStandard().build();
         World unknown = new Terrain() {

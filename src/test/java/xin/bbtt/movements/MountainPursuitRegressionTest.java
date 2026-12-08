@@ -99,10 +99,14 @@ final class MountainPursuitRegressionTest extends ElytraCommandTestSupport {
     }
 
     @Test void followsSixteenBlockPerSecondTargetOverEighteenBlockMountain() throws Exception {
-        exercise(false, 720f);
+        exercise(false, 720f, true);
     }
 
-    private void exercise(boolean ceiling, float initialYaw) throws Exception {
+    @Test void followsMountainWithoutSuspendingPhysicsForPlanning() throws Exception {
+        exercise(false, 720f, false);
+    }
+
+    private void exercise(boolean ceiling, float initialYaw, boolean awaitPlanner) throws Exception {
         dimensions.set(0, NbtMap.builder().putBoolean("has_ceiling", ceiling)
                 .putInt("min_y", 0).putInt("height", 256).putInt("logical_height", ceiling ? 128 : 256).build());
         RollingWorld world = new RollingWorld();
@@ -152,11 +156,12 @@ final class MountainPursuitRegressionTest extends ElytraCommandTestSupport {
                             RollingWorld.groundHeight(x) - entity.getPosition().y, 0));
                 }
                 if (entity.getPosition().x < -75 && entity.getPosition().x > -285) targetCrossedRollingTerrain = true;
-                // Wait for genuine worker results, never replace/publish routes ourselves.
-                // This keeps the simulated 20 Hz clock independent of machine throughput.
-                awaitPlanning(follow);
-                Object child = field(follow, "child");
-                if (child instanceof ElytraFlyMovement) awaitPlanning(child);
+                if (awaitPlanner) {
+                    // Baseline geometry proof: simulated time waits for genuine worker results.
+                    awaitPlanning(follow);
+                    Object child = field(follow, "child");
+                    if (child instanceof ElytraFlyMovement) awaitPlanning(child);
+                }
                 follow.onTick();
                 if (tick < 300) assertEquals(false, field(follow, "landing"),
                         "moving target must not trigger landing/abort after takeoff: tick=" + tick);
@@ -258,6 +263,7 @@ final class MountainPursuitRegressionTest extends ElytraCommandTestSupport {
                     world.getEntities().remove(ROCKET_ID);
                     rocketTicks = 0;
                 }
+                if (!awaitPlanner) Thread.sleep(50);
             }
             String diagnostic = "ticks=" + tick + " position=" + movementSync.position.get()
                     + " velocity=" + movementSync.velocity.get() + " deployments=" + deployments
