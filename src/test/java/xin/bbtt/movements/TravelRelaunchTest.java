@@ -36,6 +36,7 @@ final class TravelRelaunchTest {
     private List<PathStep> walkingRoute = List.of();
     private Sync sync;
     private TravelMovement travel;
+    private int walkingPlans;
 
     private void start(boolean fireworks) {
         BlockState stone = new BlockState("minecraft:stone", 1, Map.of(), "block", 1.5, true, "STONE");
@@ -54,7 +55,10 @@ final class TravelRelaunchTest {
         Vector3i goal = new Vector3i(400, 64, 0);
         long generation = sync.beginStaticNavigationRequest(goal);
         travel = new TravelMovement(goal, generation, true, new TravelMovement.Legs() {
-            @Override public List<PathStep> plan(Vector3i destination) { return walkingRoute; }
+            @Override public List<PathStep> plan(Vector3i destination) {
+                walkingPlans++;
+                return walkingRoute;
+            }
             @Override public double flightCost(Vector3i destination) { return 100; }
             @Override public Movement walk(List<PathStep> path, Vector3i destination, boolean intermediate) {
                 if (walkingRoute.isEmpty()) throw new AssertionError("a relaunch must not start walking");
@@ -105,6 +109,7 @@ final class TravelRelaunchTest {
         assertEquals(0, sync.aborts);
         relaunch();
         assertEquals(2, flights.size(), "the next leg is a fresh flight from the landing");
+        assertEquals(1, walkingPlans, "a short landing also retains the selected flight route");
     }
 
     @Test void glideEndingInTheAirAfterProgressIsNotAbandoned() {
@@ -130,6 +135,7 @@ final class TravelRelaunchTest {
         assertEquals(0, sync.aborts);
         relaunch();
         assertEquals(2, flights.size(), "the retry is a fresh flight");
+        assertEquals(1, walkingPlans, "only the initial route comparison searches the ground");
     }
 
     @Test void landingWithoutProgressAbortsOnceTakeoffRetriesAreSpent() {

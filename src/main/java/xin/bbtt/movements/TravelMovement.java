@@ -795,7 +795,7 @@ public final class TravelMovement extends Movement {
         retryingTakeoff = false;
         lastLaunchAttempt = new Vector3d(sync.position.get());
         stage = Stage.PREPARE;
-        routeSelected = false;
+        routeSelected = true;
         fly = allowFlight;
         flightRetryBlocked = false;
         takeoffForLanding = false;
