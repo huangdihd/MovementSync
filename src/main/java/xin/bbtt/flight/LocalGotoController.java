@@ -99,21 +99,35 @@ public final class LocalGotoController implements AutoCloseable {
         int[] flights = resources.rocketFlightDurations();
         if (resources.attached() || resources.cooldownTicks() > 0 || flights.length == 0) return null;
         var lifetime = FireworkSchedule.lifetimeBounds(flights[0]);
-        for (float seedPitch : new float[] {pitch, POWERED_CRUISE_RESERVE_PITCH, -55}) {
-            var selected = new ElytraFlightController.Decision(yaw, seedPitch, true,
-                    ElytraFlightController.Phase.CRUISE);
-            var episode = prepareRocketEpisode(world, movement, initial, selected, HORIZON,
-                    lifetime, goal, route, false);
-            var proof = episode.prefix().isEmpty() ? null : rocketTransitionProof(world, movement, initial,
-                    episode.prefix(), episode.reserve(), episode.bridge(), goal, resources, route);
-            boolean entry = proof != null && launchEntryPermitted(world, movement, initial, resources, proof);
-            if (!entry) continue;
-            var controls = new ArrayList<ElytraFlightController.Decision>();
-            episode.prefix().forEach(step -> controls.add(step.control()));
-            episode.reserve().forEach(step -> controls.add(step.control()));
-            episode.bridge().forEach(step -> controls.add(step.control()));
-            return new PreparedLaunch(controls, lifetime);
+        PreparedLaunch fallback = null;
+        PhysicsState delayed1 = route.pursuit()
+                ? advanceUnpoweredGlide(world, movement, initial, yaw, pitch, 1) : null;
+        PhysicsState delayed2 = delayed1 == null ? null
+                : advanceUnpoweredGlide(world, movement, delayed1, yaw, pitch, 1);
+        for (boolean allowReverse : new boolean[] {false, true}) {
+            for (float seedPitch : new float[] {pitch, POWERED_CRUISE_RESERVE_PITCH, -55}) {
+                var selected = new ElytraFlightController.Decision(yaw, seedPitch, true,
+                        ElytraFlightController.Phase.CRUISE);
+                var episode = prepareRocketEpisode(world, movement, initial, selected, HORIZON,
+                        lifetime, goal, route, false, NO_CANCELLATION, null, false, allowReverse,
+                        allowReverse);
+                var proof = episode.prefix().isEmpty() ? null : rocketTransitionProof(world, movement, initial,
+                        episode.prefix(), episode.reserve(), episode.bridge(), goal, resources, route);
+                boolean entry = proof != null && launchEntryPermitted(world, movement, initial, resources, proof);
+                if (!entry) continue;
+                var controls = new ArrayList<ElytraFlightController.Decision>();
+                episode.prefix().forEach(step -> controls.add(step.control()));
+                episode.reserve().forEach(step -> controls.add(step.control()));
+                episode.bridge().forEach(step -> controls.add(step.control()));
+                var prepared = new PreparedLaunch(controls, lifetime);
+                if (!route.pursuit()
+                        || launchSurvivesDelay(world, movement, delayed1, controls, lifetime, goal, resources, route)
+                        && launchSurvivesDelay(world, movement, delayed2, controls, lifetime, goal, resources, route))
+                    return prepared;
+                if (fallback == null) fallback = prepared;
+            }
         }
+        if (fallback != null) return fallback;
         if (!allowWindow) return null;
         // A confined climb can make every whole-lifetime episode depend on the exact deployed
         // body. Static travel instead prepares the P5b window: constant powered controls whose
@@ -126,6 +140,30 @@ public final class LocalGotoController implements AutoCloseable {
             return new PreparedLaunch(List.of(selected), lifetime, true);
         }
         return null;
+    }
+
+    private static PhysicsState advanceUnpoweredGlide(World world, MovementParameters movement,
+            PhysicsState state, float yaw, float pitch, int ticks) {
+        PhysicsState current = state;
+        for (int i = 0; i < ticks; i++) {
+            var next = new GlidingPhysics(yaw, pitch, false, PlayerInput.NONE, movement).step(world,
+                    current, PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+            if (next.onGround() || next.collidedX() || next.collidedZ()) return null;
+            current = new PhysicsState(next.position(), next.velocity(), false,
+                    next.fallDistance(), PlayerPose.GLIDING);
+        }
+        return current;
+    }
+
+    private static boolean launchSurvivesDelay(World world, MovementParameters movement,
+            PhysicsState delayed, List<ElytraFlightController.Decision> controls,
+            FireworkSchedule.LifetimeBounds lifetime, Vector3d goal,
+            HazardRecovery.Context resources, WaypointFlightTarget route) {
+        if (delayed == null) return false;
+        var episode = rocketEpisode(world, movement, delayed, controls, lifetime);
+        var proof = rocketTransitionProof(world, movement, delayed, episode.prefix(), episode.reserve(),
+                episode.bridge(), goal, resources, route);
+        return proof != null && launchEntryPermitted(world, movement, delayed, resources, proof);
     }
 
     private static PreparedEpisode windowLaunchEpisode(World world, MovementParameters movement,
@@ -357,10 +395,10 @@ public final class LocalGotoController implements AutoCloseable {
         }
         var lookahead = workerRoute.lookahead(world, source.state());
         validateRequest.run();
-        // Pursuit outside its validated corridor (a held rocket control can carry it out) would
+        // Pursuit or an already-attached rocket pushed outside its validated corridor would
         // otherwise have every candidate refused by admission's containment replay. Recapture
-        // under the execution-witness standard used for pursuit without a validated route.
-        boolean offRoute = tracking != null && route.terrainValidated()
+        // under an exact airborne execution witness instead of flying blind into walls or lava.
+        boolean offRoute = (tracking != null || attached) && route.terrainValidated()
                 && !route.contains(source.state().position(), source.state().position());
         WaypointFlightTarget controlCorridor = route.terrainValidated() && !offRoute ? route : null;
         WaypointFlightTarget rocketCorridor = controlCorridor == null && (tracking != null || knownReturn)
@@ -382,9 +420,13 @@ public final class LocalGotoController implements AutoCloseable {
         // Fixed window proof with replanning under thrust (P5b), not a whole-lifetime episode.
         boolean windowRocket = false;
         boolean attachedWindow = false;
+        boolean attachedEscape = false;
+        boolean witnessRocketCorridor = false;
         boolean terminalArrival = false;
         boolean arrivalApproach = false;
         boolean strictReturnFallMargin = knownReturn && tracking == null;
+        boolean attachedPursuitFallMargin = attached && tracking != null
+                && source.state().fallDistance() < movement.safeFallDistance();
         boolean requireAirborne = tracking != null || route.partial() || !route.landingIntent();
         Status status = Status.UNPROVEN;
         if (tracking == null && normalLanding(world, source.state(), goal)) {
@@ -404,6 +446,8 @@ public final class LocalGotoController implements AutoCloseable {
             var scoringTarget = tracking;
             if (tracking != null) {
                 Vector3d routedAim = tracking.position();
+                if (attached && normalLanding(world, new PhysicsState(routedAim, new Vector3d(), true, 0,
+                        PlayerPose.STANDING), routedAim)) routedAim.y += 4;
                 routedAim.y = Math.max(routedAim.y, forwardPoint.y);
                 Vector3d horizontalVelocity = tracking.velocity();
                 horizontalVelocity.y = 0;
@@ -419,7 +463,8 @@ public final class LocalGotoController implements AutoCloseable {
                             source.state().position().z - goal.z) < 32);
             boolean needsClimb = source.state().position().y < goal.y - 1;
             arrivalApproach = supportedGoal && arriving && !needsClimb;
-            boolean preserveFallMargin = strictReturnFallMargin || arrivalApproach;
+            boolean preserveFallMargin = strictReturnFallMargin || arrivalApproach
+                    || attachedPursuitFallMargin;
             LocalLookaheadSolver.PrefixValidator expiryValidator = null;
             if (attached) {
                 expiryValidator = candidate -> attachmentExpiryTicks(world, movement, source.state(), candidate,
@@ -464,12 +509,14 @@ public final class LocalGotoController implements AutoCloseable {
                     // A constant-control horizon is a search seed, not the safety proof
                     // for a maneuvering episode. Pursuit may need to turn or climb before
                     // that seed's horizon ends; the complete lifetime proof decides safety.
-                    if (pursuitNeedsSpeed(source.state(), tracking)
-                            || preferPowered(powered.prefix().size(), powered.score(), unpowered)
-                            || tracking != null && (powered.score() > unpowered.score()
-                                    || pursuitCoastNeedsRenewal(world, movement, source.state(), unpowered,
-                                            resources, goal, controlCorridor, validateRequest))
-                            || arrivalNeedsThrust) {
+                    boolean aheadOfPursuit = pursuitAheadOfTarget(source.state(), tracking);
+                    boolean needsPursuitRocket = tracking != null && (pursuitCoastNeedsRenewal(world, movement,
+                            source.state(), unpowered, resources, goal, controlCorridor, validateRequest)
+                            || !aheadOfPursuit && (pursuitNeedsSpeed(source.state(), tracking)
+                                    || powered.prefix().size() > unpowered.prefix().size()));
+                    if (tracking != null ? needsPursuitRocket
+                            : preferPowered(powered.prefix().size(), powered.score(), unpowered)
+                                    || arrivalNeedsThrust) {
                         prefix = withFirstRocket(powered.prefix(), true);
                         rocket = true;
                     }
@@ -518,13 +565,35 @@ public final class LocalGotoController implements AutoCloseable {
                 // A second rocket search adds worker latency to every strict refusal. Only a
                 // static lava escape, whose unpowered alternative is itself sinking, hands over.
                 var episodeOrigin = rocket ? rocketOrigin : source.state();
-                var episode = prepareEpisode(world, movement, episodeOrigin, prefix.get(0).control(),
-                        attached || rocket, rocket, prefix.size(),
-                        rocket ? FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]) : null,
-                        goal, terminalArrival && !rocket,
-                        tracking == null && (!arrivalApproach || terminalArrival),
-                        episodeCorridor, preserveFallMargin, validateRequest, tracking,
-                        tracking == null && lavaMargin);
+                var rocketLifetimeBounds = rocket
+                        ? FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]) : null;
+                boolean skipShortPursuitCorridor = rocket && tracking != null && episodeCorridor != null
+                        && Math.hypot(episodeCorridor.goal().x - episodeOrigin.position().x,
+                                episodeCorridor.goal().z - episodeOrigin.position().z)
+                                + episodeCorridor.corridorRadius()
+                                < rocketLifetimeBounds.maximumPoweredTicks() * 1.35;
+                var episode = skipShortPursuitCorridor
+                        ? new PreparedEpisode(List.of(), List.of(), List.of(), episodeOrigin)
+                        : prepareEpisode(world, movement, episodeOrigin, prefix.get(0).control(),
+                                attached || rocket, rocket, prefix.size(), rocketLifetimeBounds,
+                                goal, terminalArrival && !rocket,
+                                tracking == null && (!arrivalApproach || terminalArrival),
+                                episodeCorridor, preserveFallMargin, validateRequest, tracking,
+                                tracking == null && lavaMargin, tracking == null);
+                if (rocket && episode.prefix().isEmpty() && tracking != null && episodeCorridor != null) {
+                    // A short pursuit corridor cannot hold a full forward rocket burn without
+                    // reversing; fall back to an exact all-outcome swept-body execution witness.
+                    Vector3d witnessGoal = new Vector3d(goal);
+                    if (route.terrainValidated()) witnessGoal.y = Math.max(witnessGoal.y, route.position().y);
+                    episode = prepareEpisode(world, movement, episodeOrigin, requestedControl,
+                            true, true, requestedTicks, rocketLifetimeBounds,
+                            witnessGoal, false, false, null, preserveFallMargin, validateRequest,
+                            tracking, false, false);
+                    if (!episode.prefix().isEmpty()) {
+                        rocketCorridor = null;
+                        witnessRocketCorridor = true;
+                    }
+                }
                 prefix = episode.prefix();
                 reserve = episode.reserve();
                 bridge = episode.bridge();
@@ -533,10 +602,11 @@ public final class LocalGotoController implements AutoCloseable {
                 if (!prefix.isEmpty()) status = Status.SAFE_PREFIX;
                 // Thrust cannot be cancelled, and confined static routes (a slot under the
                 // nether roof) admit no fixed control that suits every lifetime. Fall back to
-                // the field-proven window: every published tick and its powered reserve are
-                // replayed, rejection is checked over admission's window, and the controller
-                // keeps replanning while attached. Pursuit and lava escape keep strict proofs.
-                if (rocket && prefix.isEmpty() && tracking == null && !lavaMargin) {
+                // the field-proven window away from arrival or when climbing up to a higher
+                // ledge (while attached escape keeps steering clear of walls/lava after climb);
+                // never fire an unproven window rocket once already at goal elevation.
+                if (rocket && prefix.isEmpty() && tracking == null && !lavaMargin
+                        && (!arriving || needsClimb)) {
                     var window = prepareEpisode(world, movement, rocketOrigin, requestedControl,
                             true, true, requestedTicks, goal, false, false, episodeCorridor,
                             preserveFallMargin, validateRequest);
@@ -559,36 +629,69 @@ public final class LocalGotoController implements AutoCloseable {
                 status = Status.SAFE_PREFIX;
             }
             if (prefix.isEmpty()) {
-                // The generic solver deliberately excludes ground contact; bounded goal-only
-                // braking may include a harmless supported touchdown, never arbitrary ground.
-                var brake = new ElytraFlightController.Decision(forward, -45, false,
-                        tracking == null ? ElytraFlightController.Phase.LANDING
-                                : ElytraFlightController.Phase.CRUISE);
-                var fallback = prepareEpisode(world, movement, source.state(), brake,
-                        attached, false, RESERVE_TICKS, goal, tracking == null,
-                        tracking == null, controlCorridor, preserveFallMargin, validateRequest);
-                prefix = fallback.prefix();
-                reserve = fallback.reserve();
-                bridge = fallback.bridge();
-                episodeEnd = fallback.end();
-                rocket = false;
-                if (!prefix.isEmpty()) status = Status.SAFE_PREFIX;
+                if (attached) {
+                    // Active rocket thrust cannot be cancelled and cannot authorize landing.
+                    // When forward headings are blocked (wall/lava ahead), search lateral and
+                    // reverse airborne escape attitudes rather than going UNPROVEN under thrust.
+                    WaypointFlightTarget[] corridors = controlCorridor == null
+                            ? new WaypointFlightTarget[] {null}
+                            : new WaypointFlightTarget[] {controlCorridor, null};
+                    escapeSearch: for (var escapeCorridor : corridors) {
+                        for (float offset : new float[] {0, 90, -90, 135, -135, 180}) {
+                            for (float escapePitch : new float[] {0, -20, -45, 20}) {
+                                var escape = new ElytraFlightController.Decision(forward + offset,
+                                        escapePitch, false, ElytraFlightController.Phase.CRUISE);
+                                var candidate = prepareEpisode(world, movement, source.state(), escape,
+                                        true, false, RESERVE_TICKS, goal, false, false,
+                                        escapeCorridor, preserveFallMargin, validateRequest);
+                                if (!candidate.prefix().isEmpty()) {
+                                    prefix = candidate.prefix();
+                                    reserve = candidate.reserve();
+                                    bridge = candidate.bridge();
+                                    episodeEnd = candidate.end();
+                                    rocket = false;
+                                    attachedEscape = escapeCorridor == null;
+                                    status = Status.SAFE_PREFIX;
+                                    break escapeSearch;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // The generic solver deliberately excludes ground contact; bounded goal-only
+                    // braking may include a harmless supported touchdown, never arbitrary ground.
+                    var brake = new ElytraFlightController.Decision(forward, -45, false,
+                            tracking == null ? ElytraFlightController.Phase.LANDING
+                                    : ElytraFlightController.Phase.CRUISE);
+                    var fallback = prepareEpisode(world, movement, source.state(), brake,
+                            false, false, RESERVE_TICKS, goal, tracking == null,
+                            tracking == null, controlCorridor, preserveFallMargin, validateRequest);
+                    prefix = fallback.prefix();
+                    reserve = fallback.reserve();
+                    bridge = fallback.bridge();
+                    episodeEnd = fallback.end();
+                    rocket = false;
+                    if (!prefix.isEmpty()) status = Status.SAFE_PREFIX;
+                }
             }
         }
         if (!prefix.isEmpty() && attached) {
             var selected = prefix.get(0).control();
             int maximumPrefixTicks = prefix.size();
+            WaypointFlightTarget attachedCorridor = attachedEscape ? null : controlCorridor;
             PreparedEpisode longestReplay = null;
             for (int prefixTicks = maximumPrefixTicks; prefixTicks > 0; prefixTicks--) {
                 var episode = prepareEpisode(world, movement, source.state(), selected,
                         true, false, prefixTicks, goal, false,
-                        tracking == null && !arrivalApproach, controlCorridor,
-                        strictReturnFallMargin || arrivalApproach, validateRequest);
+                        tracking == null && !arrivalApproach && !attachedEscape, attachedCorridor,
+                        strictReturnFallMargin || arrivalApproach || attachedPursuitFallMargin,
+                        validateRequest);
                 if (episode.prefix().isEmpty()) continue;
                 if (longestReplay == null) longestReplay = episode;
                 var proof = attachmentExpiryProof(world, movement, source.state(), episode.prefix(),
                         episode.reserve(), episode.bridge(), goal,
-                        strictReturnFallMargin || arrivalApproach, controlCorridor, validateRequest);
+                        strictReturnFallMargin || arrivalApproach || attachedPursuitFallMargin,
+                        attachedCorridor, validateRequest);
                 if (proof == null) {
                     continue;
                 }
@@ -600,11 +703,12 @@ public final class LocalGotoController implements AutoCloseable {
                 episodeEnd = poweredBranch.get(poweredBranch.size() - 1);
                 break;
             }
-            // Static travel under thrust through a confined slot: an expiry proof for every
-            // possible tick may not exist, but an uncontrolled body certainly hits the walls.
-            // Publish the powered replay; admission re-checks expiry over its window each tick.
+            // Static travel under thrust through a confined slot or while carrying active
+            // thrust into arrival: an expiry proof for every possible tick may not exist,
+            // but an uncontrolled body certainly hits walls or lava. Publish the strictly
+            // airborne powered replay; admission re-checks expiry over its window each tick.
             if (attachmentExpiryProof == null && longestReplay != null && tracking == null
-                    && !arrivalApproach && !(knownReturn && needsLavaMargin(world, source.state()))) {
+                    && !(knownReturn && needsLavaMargin(world, source.state()))) {
                 prefix = longestReplay.prefix();
                 reserve = longestReplay.reserve();
                 bridge = longestReplay.bridge();
@@ -673,14 +777,15 @@ public final class LocalGotoController implements AutoCloseable {
             rocketControls = controls;
             rocketHandOverYaw = rejectionHandOver.isEmpty() ? null : rejectionHandOver.get(0).control().yaw();
         }
-        for (int rocketRebaseAttempt = 0; rocketRebaseAttempt < 2; rocketRebaseAttempt++) {
+        PhysicsState provedRocketOrigin = rocketOrigin;
+        for (int rocketRebaseAttempt = 0; rocketRebaseAttempt < 3; rocketRebaseAttempt++) {
             if (!prefix.isEmpty() && rocket && rocketTransitionProof != null && rocketControls != null) {
                 var liveSource = FlightControlAdmission.snapshot(sync);
-                if (liveSource.tick() > source.tick()) {
+                if (liveSource.tick() > source.tick() || !source.state().equals(provedRocketOrigin)) {
                     // Admission replays every lifetime branch from the live body inside the
-                    // published witness. A source-time witness is already behind that body, so
-                    // re-prove the same fixed controls from it; no search, and no gate skipped.
-                    // A takeoff seconds above support has no ticks to spare for a stale proof.
+                    // published witness. A source-time or predicted-latency witness may not
+                    // match that body, so re-prove the same fixed controls from it; no search,
+                    // and no gate skipped.
                     var liveResources = resources.afterTicks((int) (liveSource.tick() - source.tick()), false);
                     var liveEpisode = rocketEpisode(world, movement, liveSource.state(), rocketControls,
                             FireworkSchedule.lifetimeBounds(resources.rocketFlightDurations()[0]),
@@ -703,7 +808,8 @@ public final class LocalGotoController implements AutoCloseable {
                         episodeEnd = liveEpisode.end();
                         rejectionHandOver = liveEpisode.rejectionHandOver();
                         rocketTransitionProof = liveProof;
-                        publicationSource = liveSource;
+                        provedRocketOrigin = liveSource.state();
+                        publicationSource = liveSource.tick() > source.tick() ? liveSource : source;
                         publicationResources = liveResources;
                     }
                 }
@@ -765,7 +871,7 @@ public final class LocalGotoController implements AutoCloseable {
                     if (!sync.rebaseForwardFlightEmergency(owner, source, publicationSource, route)) {
                         // A rocket transition proof spans dozens of lifetime branches and can cross
                         // one 50 ms tick boundary; retry once from the fresh live tick edge.
-                        if (rocket && rocketRebaseAttempt == 0 && !prefix.isEmpty()
+                        if (rocket && rocketRebaseAttempt < 2 && !prefix.isEmpty()
                                 && sync.physicsTickVersion() > publicationSource.tick()) {
                             retryRocketRebase = true;
                         } else {
@@ -783,16 +889,18 @@ public final class LocalGotoController implements AutoCloseable {
                         if (arrivalApproach && !rocket) {
                             admissionRoute = attachmentExpiryProof == null
                                     ? executionCorridor(world, movement, prefix, reserve,
-                                            bridge, false, goal, terminalArrival)
+                                            bridge, attachedWindow, goal, terminalArrival)
                                     : attachmentExpiryProof.corridor();
-                        } else if (controlCorridor == null) {
+                        } else if (controlCorridor == null || attachedEscape
+                                || witnessRocketCorridor && rocketTransitionProof != null) {
                             if (rocketTransitionProof != null)
                                 admissionRoute = rocketTransitionProof.corridor();
                             else if (attachmentExpiryProof != null)
                                 admissionRoute = attachmentExpiryProof.corridor();
-                            else if (tracking != null)
+                            else if (tracking != null || attachedWindow || !route.terrainValidated()
+                                    && !routeContainsSteps(world, movement, route, prefix, reserve, bridge, false))
                                 admissionRoute = executionCorridor(world, movement, prefix, reserve,
-                                        bridge, false, goal, false);
+                                        bridge, attachedWindow, goal, terminalArrival);
                         }
                         boolean admissionRequiresAirborne = rocket || !terminalArrival
                                 && (requireAirborne || arrivalApproach);
@@ -943,11 +1051,23 @@ public final class LocalGotoController implements AutoCloseable {
             boolean prefixLanding, boolean reserveLanding, WaypointFlightTarget corridor,
             boolean preserveFallMargin, Runnable validateRequest, LocalLookaheadSolver.MovingTarget tracking,
             boolean rejectionHandOver) {
+        return prepareEpisode(world, movement, initial, selected, powered, rocket, maximumPrefixTicks,
+                rocketLifetime, goal, prefixLanding, reserveLanding, corridor, preserveFallMargin,
+                validateRequest, tracking, rejectionHandOver, true);
+    }
+
+    private static PreparedEpisode prepareEpisode(World world, MovementParameters movement,
+            PhysicsState initial, ElytraFlightController.Decision selected,
+            boolean powered, boolean rocket, int maximumPrefixTicks,
+            FireworkSchedule.LifetimeBounds rocketLifetime, Vector3d goal,
+            boolean prefixLanding, boolean reserveLanding, WaypointFlightTarget corridor,
+            boolean preserveFallMargin, Runnable validateRequest, LocalLookaheadSolver.MovingTarget tracking,
+            boolean rejectionHandOver, boolean allowReverseFallback) {
         validateRequest.run();
         if (rocketLifetime != null)
             return prepareRocketEpisode(world, movement, initial, selected, maximumPrefixTicks,
                     rocketLifetime, goal, corridor, preserveFallMargin, validateRequest, tracking,
-                    rejectionHandOver);
+                    rejectionHandOver, allowReverseFallback);
         for (int prefixTicks = maximumPrefixTicks; prefixTicks > 0; prefixTicks--) {
             validateRequest.run();
             var trajectory = replay(world, movement, initial, selected, powered,
@@ -1031,7 +1151,7 @@ public final class LocalGotoController implements AutoCloseable {
             WaypointFlightTarget corridor, boolean preserveFallMargin, Runnable validateRequest,
             LocalLookaheadSolver.MovingTarget tracking) {
         return prepareRocketEpisode(world, movement, initial, selected, maximumPrefixTicks, lifetime,
-                goal, corridor, preserveFallMargin, validateRequest, tracking, false);
+                goal, corridor, preserveFallMargin, validateRequest, tracking, false, true);
     }
 
     /** Strict search first: the rocket controls stay safe without thrust. Only when none
@@ -1041,19 +1161,37 @@ public final class LocalGotoController implements AutoCloseable {
             PhysicsState initial, ElytraFlightController.Decision selected, int maximumPrefixTicks,
             FireworkSchedule.LifetimeBounds lifetime, Vector3d goal,
             WaypointFlightTarget corridor, boolean preserveFallMargin, Runnable validateRequest,
-            LocalLookaheadSolver.MovingTarget tracking, boolean rejectionHandOver) {
+            LocalLookaheadSolver.MovingTarget tracking, boolean rejectionHandOver,
+            boolean allowReverseFallback) {
+        return prepareRocketEpisode(world, movement, initial, selected, maximumPrefixTicks, lifetime,
+                goal, corridor, preserveFallMargin, validateRequest, tracking, rejectionHandOver,
+                tracking == null, allowReverseFallback);
+    }
+
+    private static PreparedEpisode prepareRocketEpisode(World world, MovementParameters movement,
+            PhysicsState initial, ElytraFlightController.Decision selected, int maximumPrefixTicks,
+            FireworkSchedule.LifetimeBounds lifetime, Vector3d goal,
+            WaypointFlightTarget corridor, boolean preserveFallMargin, Runnable validateRequest,
+            LocalLookaheadSolver.MovingTarget tracking, boolean rejectionHandOver,
+            boolean initialAllowReverse, boolean allowReverseFallback) {
         var strict = searchRocketEpisode(world, movement, initial, selected, maximumPrefixTicks,
-                lifetime, goal, corridor, preserveFallMargin, validateRequest, tracking, null);
+                lifetime, goal, corridor, preserveFallMargin, validateRequest, tracking, null,
+                initialAllowReverse);
+        if (strict.prefix().isEmpty() && !initialAllowReverse && allowReverseFallback && corridor != null) {
+            strict = searchRocketEpisode(world, movement, initial, selected, maximumPrefixTicks,
+                    lifetime, goal, corridor, preserveFallMargin, validateRequest, tracking, null, true);
+        }
         if (!strict.prefix().isEmpty() || !rejectionHandOver) return strict;
         return searchRocketEpisode(world, movement, initial, selected, maximumPrefixTicks,
-                lifetime, goal, corridor, preserveFallMargin, validateRequest, tracking, selected.yaw());
+                lifetime, goal, corridor, preserveFallMargin, validateRequest, tracking, selected.yaw(),
+                initialAllowReverse || allowReverseFallback);
     }
 
     private static PreparedEpisode searchRocketEpisode(World world, MovementParameters movement,
             PhysicsState initial, ElytraFlightController.Decision selected, int maximumPrefixTicks,
             FireworkSchedule.LifetimeBounds lifetime, Vector3d goal,
             WaypointFlightTarget corridor, boolean preserveFallMargin, Runnable validateRequest,
-            LocalLookaheadSolver.MovingTarget tracking, Float handOverYaw) {
+            LocalLookaheadSolver.MovingTarget tracking, Float handOverYaw, boolean allowReverse) {
         validateRequest.run();
         int executableTicks = lifetime.maximumPoweredTicks() + 1;
         int totalProofTicks = executableTicks + HANDOFF_BRIDGE_TICKS;
@@ -1084,6 +1222,21 @@ public final class LocalGotoController implements AutoCloseable {
                     preserveFallMargin, validateRequest, handOverYaw))
                 return rocketEpisode(world, movement, initial, directControls, lifetime, corridor,
                         preserveFallMargin, validateRequest, handOverYaw);
+        } else if (tracking != null && corridor == null) {
+            // Fast path for open-air pursuit execution witnesses: try a straight climb+cruise
+            // before combinatorial beam search so rocket publication finishes within a single tick.
+            float[] cruisePitches = initial.position().y < searchGoal.y
+                    ? new float[] {-10, 0} : new float[] {0, -10};
+            for (float cruisePitch : cruisePitches) {
+                var cruise = new ElytraFlightController.Decision(selected.yaw(), cruisePitch, false, selected.phase());
+                var directControls = new ArrayList<ElytraFlightController.Decision>(totalProofTicks);
+                for (int tick = 0; tick < totalProofTicks; tick++)
+                    directControls.add(tick < 4 ? fixed : cruise);
+                if (validRocketControls(world, movement, initial, directControls, lifetime, null,
+                        preserveFallMargin, validateRequest, handOverYaw))
+                    return rocketEpisode(world, movement, initial, directControls, lifetime, null,
+                            preserveFallMargin, validateRequest, handOverYaw);
+            }
         }
         var controls = List.of(fixed);
         boolean rejectionMustStayAirborne = DangerousEntryGate.exposed(world, initial);
@@ -1102,7 +1255,7 @@ public final class LocalGotoController implements AutoCloseable {
             var next = new ArrayList<RocketSearchNode>();
             for (var node : nodes) {
                 for (var control : rocketControlBank(selected,
-                        node.controls().get(node.controls().size() - 1))) {
+                        node.controls().get(node.controls().size() - 1), allowReverse)) {
                     validateRequest.run();
                     var advanced = node.branches();
                     for (int offset = 0; offset < segmentTicks && advanced != null; offset++) {
@@ -1398,10 +1551,14 @@ public final class LocalGotoController implements AutoCloseable {
     }
 
     private static List<ElytraFlightController.Decision> rocketControlBank(
-            ElytraFlightController.Decision selected, ElytraFlightController.Decision previous) {
+            ElytraFlightController.Decision selected, ElytraFlightController.Decision previous,
+            boolean allowReverse) {
         var controls = new ArrayList<ElytraFlightController.Decision>();
-        float[] yaws = {selected.yaw(), selected.yaw() + 180, selected.yaw() - 45,
-                selected.yaw() + 45, previous.yaw()};
+        float[] yaws = allowReverse
+                ? new float[] {selected.yaw(), selected.yaw() + 180, selected.yaw() - 45,
+                        selected.yaw() + 45, previous.yaw()}
+                : new float[] {selected.yaw(), selected.yaw() - 45,
+                        selected.yaw() + 45, previous.yaw()};
         float[] pitches = {selected.pitch(), 0, POWERED_CRUISE_RESERVE_PITCH, -55, 20, 60};
         for (float yaw : yaws) for (float pitch : pitches) {
             var control = new ElytraFlightController.Decision(yaw, pitch, false, selected.phase());
@@ -1466,9 +1623,13 @@ public final class LocalGotoController implements AutoCloseable {
                     position.z - start.z - fraction * deltaZ);
             if (distance >= nearestDistance) continue;
             nearestDistance = distance;
-            // Clear the top of an ascending edge before crossing it. Horizontal
-            // projection alone maps a vertical climb to its foot, below the obstacle.
-            altitude = end.y > start.y ? end.y : start.y + fraction * (end.y - start.y);
+            // Clear steep ascending edges ahead of arrival without turning a long gentle
+            // ramp into an immediate vertical-wall penalty at its entry.
+            double horizontalLength = Math.sqrt(lengthSquared);
+            double altitudeFraction = end.y > start.y
+                    ? (horizontalLength == 0 ? 1 : Math.min(1, fraction + 12 / horizontalLength))
+                    : fraction;
+            altitude = start.y + altitudeFraction * (end.y - start.y);
         }
         return altitude;
     }
@@ -2000,6 +2161,26 @@ public final class LocalGotoController implements AutoCloseable {
         return List.copyOf(points);
     }
 
+    private static boolean routeContainsSteps(World world, MovementParameters movement,
+            WaypointFlightTarget route, List<FlightControlAdmission.Step> prefix,
+            List<FlightControlAdmission.Step> reserve, List<FlightControlAdmission.Step> bridge,
+            boolean powered) {
+        return routeContainsSegment(world, movement, route, prefix, powered)
+                && routeContainsSegment(world, movement, route, reserve, powered)
+                && routeContainsSegment(world, movement, route, bridge, powered);
+    }
+
+    private static boolean routeContainsSegment(World world, MovementParameters movement,
+            WaypointFlightTarget route, List<FlightControlAdmission.Step> steps, boolean powered) {
+        for (var step : steps) {
+            var result = new GlidingPhysics(step.control().yaw(), step.control().pitch(), powered,
+                    PlayerInput.NONE, movement).step(world, step.expected(),
+                            PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+            if (!route.contains(step.expected().position(), result.position())) return false;
+        }
+        return true;
+    }
+
     /** Fixed, bounded arrival candidates; only exact terminal replay may admit ground contact. */
     static List<FlightControlAdmission.Step> arrival(World world, MovementParameters movement,
             PhysicsState state, Vector3d goal, boolean attached, float fallbackHeading) {
@@ -2115,6 +2296,16 @@ public final class LocalGotoController implements AutoCloseable {
             }
         }
         return best;
+    }
+
+    static boolean pursuitAheadOfTarget(PhysicsState state, LocalLookaheadSolver.MovingTarget tracking) {
+        if (tracking == null) return false;
+        Vector3d targetVelocity = tracking.velocity();
+        double targetSpeed = Math.hypot(targetVelocity.x, targetVelocity.z);
+        if (targetSpeed <= .05) return false;
+        Vector3d offset = state.position().sub(tracking.position());
+        double ahead = (offset.x * targetVelocity.x + offset.z * targetVelocity.z) / targetSpeed;
+        return ahead > 2;
     }
 
     static boolean pursuitNeedsSpeed(PhysicsState state, LocalLookaheadSolver.MovingTarget tracking) {

@@ -737,7 +737,9 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             }
             var executed = localGoto.latest();
             if (previousLowRoute != null && executed != null && executed.tick() >= lowRouteAcceptedPhysicsTick) {
-                if (executed.status() == xin.bbtt.flight.LocalGotoController.Status.UNPROVEN) {
+                if (!canRevertToPreviousLowRoute(previousLowRoute, state.position())) {
+                    previousLowRoute = null;
+                } else if (executed.status() == xin.bbtt.flight.LocalGotoController.Status.UNPROVEN) {
                     MovementSync.getLogger().info("Low-altitude route reverted: replacement unproven at tick={}, restoring {}",
                             executed.tick(), previousLowRoute.waypoints());
                     lowRoute = previousLowRoute;
@@ -1417,7 +1419,7 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             var toAim = new Vector3d(aim).sub(state.position());
             if (toAim.x * velocity.x + toAim.z * velocity.z <= 0
                     || Math.hypot(toAim.x, toAim.z) < Math.hypot(toTarget.x, toTarget.z) + 12) {
-                double forward = Math.max(24, PURSUIT_PREDICTION_TICKS * speed);
+                double forward = Math.max(52, PURSUIT_PREDICTION_TICKS * speed);
                 return new Vector3d(target.position()).add(
                         velocity.x / speed * forward,
                         velocity.y * PURSUIT_PREDICTION_TICKS,
@@ -1425,6 +1427,12 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             }
         }
         return aim;
+    }
+
+    static boolean canRevertToPreviousLowRoute(xin.bbtt.physics.WaypointFlightTarget previous,
+            Vector3d position) {
+        return previous != null && previous.contains(position, position)
+                && !previous.passedEndpoint(position);
     }
 
     static boolean preparedLaunchEligible(boolean localFollow, boolean staticTravel, boolean directLaunch,
@@ -1702,7 +1710,8 @@ public final class ElytraFlyMovement extends Movement implements NavigationBound
             // Replanning does not license steering back toward an obsolete terminal
             // waypoint. Revoke only future publication/fallback rights; admission
             // continues revalidating any finite prefix already accepted from it.
-            preparedLaunch = null;
+            // Keep preparedLaunch intact until deployment consumes it on the first
+            // airborne tick so target motion during the takeoff jump never drops launch.
             localGoto.invalidateRoute(sync, this);
             lowPursuitRouteStale = true;
         }

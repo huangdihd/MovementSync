@@ -313,8 +313,9 @@ public final class TravelMovement extends Movement {
         Movement currentChild = child;
         if (currentChild != null) {
             releasePlanningInput(movementSync);
-            if (currentChild instanceof PathMovement walk && stage == Stage.WALK && walk.waitingForRoute()
-                    && relaunchFromStalledWalk(movementSync)) {
+            if (currentChild instanceof PathMovement walk && stage == Stage.WALK
+                    && (walk.waitingForRoute() && relaunchFromStalledWalk(movementSync)
+                            || relaunchFromLongWalk(movementSync, walk))) {
                 child = null;
                 currentChild.onStop();
                 return;
@@ -532,6 +533,10 @@ public final class TravelMovement extends Movement {
                 return rejectLowFlight(originalDeploymentFailure);
             if (stopped || finished || !sync.isNavigationRequestCurrent(generation)) return true;
             relocatedYaw = candidate.yaw();
+            if (candidate.path().size() <= 1) {
+                relocationSettleTicks = 0;
+                return true;
+            }
             stage = Stage.RELOCATE;
             startChild(legs.walk(candidate.path(), candidate.destination(), true));
             return true;
@@ -555,7 +560,8 @@ public final class TravelMovement extends Movement {
                         new xin.bbtt.physics.PhysicsState(sync.position.get(), sync.velocity.get(), sync.onGround.get(), sync.fallDistance.get()),
                         new Vector3d(goal.x + .5, goal.y, goal.z + .5), sync.getMovementParameters(),
                         new xin.bbtt.physics.HazardRecovery.Context(sync.inventoryManager.getHotbarFireworkFlightDurations(),
-                                0, sync.hasAttachedFirework(), sync.getLandingMemory()), relocatedYaw);
+                                0, sync.hasAttachedFirework(), sync.getLandingMemory()), relocatedYaw,
+                        retryingTakeoff);
                 return true;
             }
             lowPlan = LowAltitudeFlightPlan.travel(sync.getWorld(),
@@ -594,9 +600,21 @@ public final class TravelMovement extends Movement {
                 new xin.bbtt.physics.PhysicsState(sync.position.get(), sync.velocity.get(), sync.onGround.get(), sync.fallDistance.get()),
                 new Vector3d(goal.x + .5, goal.y, goal.z + .5), sync.getMovementParameters(),
                 new xin.bbtt.physics.HazardRecovery.Context(sync.inventoryManager.getHotbarFireworkFlightDurations(),
-                        0, sync.hasAttachedFirework(), sync.getLandingMemory()), result, status))
-            return rejectLowFlight(originalDeploymentFailure == null
-                    ? "insufficient known-landing return reserve" : originalDeploymentFailure);
+                        0, sync.hasAttachedFirework(), sync.getLandingMemory()), result, status)) {
+            String reason = "insufficient known-landing return reserve";
+            if (!relocationAttempted && sync.onGround.get() && !sync.isGliding()
+                    && sync.countHotbarFireworks() > 0) {
+                relocationAttempted = true;
+                originalDeploymentFailure = reason;
+                relocation = InlandLaunchSearch.submit(sync.getWorld(), sync.position.get(),
+                        new Vector3d(goal.x + .5, goal.y, goal.z + .5), sync.getMovementParameters(),
+                        new xin.bbtt.physics.HazardRecovery.Context(sync.inventoryManager.getHotbarFireworkFlightDurations(),
+                                0, sync.hasAttachedFirework(), sync.getLandingMemory()), legs::plan);
+                if (stopped || finished || !sync.isNavigationRequestCurrent(generation)) relocation.cancel(true);
+                return true;
+            }
+            return rejectLowFlight(originalDeploymentFailure == null ? reason : originalDeploymentFailure);
+        }
         if (result.destination().distanceSquared(new Vector3d(goal.x + .5, goal.y, goal.z + .5)) > .01)
             return rejectLowFlight("route destination changed");
         sync.runIfNavigationRequestCurrent(generation, () -> {
@@ -773,6 +791,31 @@ public final class TravelMovement extends Movement {
         return true;
     }
 
+    static final double WALK_RELAUNCH_DISTANCE = 24;
+    static final double WALK_RELAUNCH_MIN_GOAL_DISTANCE = 48;
+
+    /**
+     * A long fallback walk after flight preparation failed under a cramped ceiling should
+     * retry flight once the bot has walked out into new terrain far from the goal, instead
+     * of trudging hundreds of blocks on foot.
+     */
+    private boolean relaunchFromLongWalk(MovementSync sync, PathMovement walk) {
+        Vector3d now = sync.position.get(), last = lastLaunchAttempt;
+        if (!routeCostMode || !allowFlight || relaunches >= MAX_RELAUNCHES) return false;
+        if (lowFlightFailure == null || last == null || walk.hasInlineChild()) return false;
+        if (Math.hypot(now.x - last.x, now.z - last.z) < WALK_RELAUNCH_DISTANCE) return false;
+        if (Math.hypot(goal.x + .5 - now.x, goal.z + .5 - now.z) <= WALK_RELAUNCH_MIN_GOAL_DISTANCE)
+            return false;
+        if (!sync.onGround.get() || sync.isGliding() || Math.abs(sync.velocity.get().y) >= .1) return false;
+        if (!xin.bbtt.physics.FlightHazards.safeLanding(sync.getWorld(), now)) return false;
+        if (!sync.hasEquippedElytra() || sync.countHotbarFireworks() == 0 || !legs.hasFlightBudget())
+            return false;
+        MovementSync.getLogger().info("Travel: fallback walk reached {}; retrying flight ({}/{})",
+                now, relaunches + 1, MAX_RELAUNCHES);
+        restartFlightPreparation(sync);
+        return true;
+    }
+
     /**
      * A walking fallback that has run out of route, standing still on safe support away from
      * where flight last failed, is the next chance to take off: try a fresh launch proof here.
@@ -847,8 +890,9 @@ public final class TravelMovement extends Movement {
         Vector3d position = MovementSync.INSTANCE.position.get();
         Node start = new Node((int) Math.floor(position.x), StandablePositionResolver.nodeY(position.y), (int) Math.floor(position.z));
         Node target = new Node(destination.x, destination.y, destination.z);
-        DStarLite.PathResult result = new DStarLite(start, target, MovementSync.INSTANCE.getWorld()).findRoute(5000);
-        if (!result.complete() && digFallback()) {
+        int walkingBudget = walkingSearchBudget(destination, goal);
+        DStarLite.PathResult result = new DStarLite(start, target, MovementSync.INSTANCE.getWorld()).findRoute(walkingBudget);
+        if (destination.equals(goal) && needsDigFallback(start, target, result) && digFallback()) {
             // Enclosed by walls and lava, a ledge has no walking route at all: dig out. DIG edges
             // cost 100 more per opening, so this search still prefers any route that needs none.
             DStarLite.PathResult dug = new DStarLite(start, target,
@@ -874,7 +918,13 @@ public final class TravelMovement extends Movement {
         return path;
     }
 
+    private static final int GOAL_WALK_SEARCH_BUDGET = 5000;
+    private static final int RELOCATION_WALK_SEARCH_BUDGET = 400;
     private static final int DIG_SEARCH_BUDGET = 20000;
+
+    static int walkingSearchBudget(Vector3i destination, Vector3i goal) {
+        return destination.equals(goal) ? GOAL_WALK_SEARCH_BUDGET : RELOCATION_WALK_SEARCH_BUDGET;
+    }
     /** Blocks one walking leg may break (about a dozen body-high openings) before flight is reconsidered. */
     static final int DIG_BLOCKS_PER_LEG = 24;
 
@@ -902,6 +952,20 @@ public final class TravelMovement extends Movement {
     /** Digging is a way out once flight has been tried here, not a route choice made up front. */
     private boolean digFallback() {
         return routeCostMode && (lowFlightFailure != null || flightStartPosition != null);
+    }
+
+    /** Only run the expensive digging search when plain walking is actually blocked or enclosed,
+     * not when a budget-capped search toward a distant goal already advances far on foot. */
+    static boolean needsDigFallback(Node start, Node target, DStarLite.PathResult result) {
+        if (result == null || result.complete()) return false;
+        if (result.path().size() <= 1) return true;
+        if (result.diagnostics() != null
+                && result.diagnostics().termination() == DStarLite.Termination.EXHAUSTED) return true;
+        Node end = result.path().get(result.path().size() - 1).getNode();
+        double startDist = Math.hypot(target.x - start.x, target.z - start.z);
+        double endDist = Math.hypot(target.x - end.x, target.z - end.z);
+        double moved = Math.hypot(end.x - start.x, end.z - start.z);
+        return startDist - endDist < RELAUNCH_MIN_PROGRESS || moved < RELAUNCH_MIN_PROGRESS;
     }
 
     private static boolean digs(List<PathStep> path) {

@@ -113,8 +113,7 @@ public final class FollowMovement extends Movement {
                 // A supported target is a landing destination, not an invented launch
                 // state. In a corridor the high-altitude reachability policy rejects
                 // this floor; the local planner must prove it from our actual state.
-                Vector3d site = ElytraFlightController.landingSite(sync.getWorld(),
-                        target.position().x, target.position().z, target.position().y + .1);
+                Vector3d site = nearTargetLandingSite(sync.getWorld(), target, keepDistance);
                 boolean local = site != null && !TravelMovement.isOpen(sync.getWorld(), sync.position.get());
                 if (site == null) site = ElytraFlightController.selectForcedLandingTarget(sync.getWorld(),
                         new PhysicsState(sync.position.get(), sync.velocity.get(), sync.onGround.get(), sync.fallDistance.get()),
@@ -170,6 +169,35 @@ public final class FollowMovement extends Movement {
                 }
             }
         }
+    }
+
+    /** Resolve a stopped follow target to the closest valid landing site within keepDistance,
+     * so a pit or ledge right beside the entity does not defer landing until the bot flies back. */
+    static Vector3d nearTargetLandingSite(xin.bbtt.world.World world, EntityFlightTarget target,
+            double keepDistance) {
+        Vector3d position = target.position();
+        Vector3d direct = ElytraFlightController.landingSite(world, position.x, position.z, position.y + .1);
+        if (direct != null && target.landingWithin(direct, keepDistance)) return direct;
+        int radius = (int) Math.floor(keepDistance);
+        Vector3d best = null;
+        double bestDistanceSquared = Double.POSITIVE_INFINITY;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                double horizontalSquared = (double) dx * dx + (double) dz * dz;
+                if (horizontalSquared > keepDistance * keepDistance || horizontalSquared >= bestDistanceSquared)
+                    continue;
+                Vector3d candidate = ElytraFlightController.landingSite(world,
+                        position.x + dx, position.z + dz, position.y + 2);
+                if (candidate == null || !target.landingWithin(candidate, keepDistance)) continue;
+                double distanceSquared = candidate.distanceSquared(position);
+                if (distanceSquared < bestDistanceSquared) {
+                    bestDistanceSquared = distanceSquared;
+                    best = candidate;
+                }
+            }
+        }
+        return best;
     }
 
     /** Resolve an airborne last observation to support, without changing the observation itself. */

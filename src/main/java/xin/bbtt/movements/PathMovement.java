@@ -904,6 +904,9 @@ public class PathMovement extends Movement {
     /** The last search found no continuation; the leg is holding position until one appears. */
     boolean waitingForRoute() { return waitingForRoute; }
 
+    /** True while an inline child (digging or block placement) owns the current step. */
+    boolean hasInlineChild() { return placement != null; }
+
     private void failUnsafeRoute() {
         completion = Completion.FAILED;
         failureReason = FailureReason.UNSAFE_ROUTE;

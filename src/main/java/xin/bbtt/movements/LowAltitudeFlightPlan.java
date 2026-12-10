@@ -92,7 +92,14 @@ final class LowAltitudeFlightPlan {
      * solve while a ground deployment has only a few ticks of glide above the floor. */
     static PlanFuture travelHeading(World world, PhysicsState state, Vector3d destination,
             MovementParameters parameters, HazardRecovery.Context context, float yaw) {
-        return submit(world, state, destination, parameters, false, false, false, context, yaw, false, true);
+        return travelHeading(world, state, destination, parameters, context, yaw, false);
+    }
+
+    static PlanFuture travelHeading(World world, PhysicsState state, Vector3d destination,
+            MovementParameters parameters, HazardRecovery.Context context, float yaw,
+            boolean requireLaunchControl) {
+        return submit(world, state, destination, parameters, false, false, false, context, yaw,
+                requireLaunchControl, true);
     }
 
     /** Static travel prepares launch controls when it can, but may still deploy without them. */
