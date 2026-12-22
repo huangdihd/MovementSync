@@ -28,10 +28,10 @@ public final class LocalGotoController implements AutoCloseable {
     private boolean busy;
     private volatile boolean closed;
     private long lastTick = Long.MIN_VALUE;
-    // Source-to-publication ticks of the last completed worker, shared by every controller in
-    // this process. Admission executes from the live body, so a rocket proof starts where the
+    // Source-to-publication ticks of the last completed worker for this controller.
+    // Admission executes from the live body, so a rocket proof starts where the
     // body will be, not where it was observed.
-    private static volatile int expectedLatencyTicks;
+    private volatile int expectedLatencyTicks;
     private PhysicsState lastState;
     private long lastEpoch = Long.MIN_VALUE;
     private long lastGeneration = Long.MIN_VALUE;
@@ -629,10 +629,10 @@ public final class LocalGotoController implements AutoCloseable {
                 status = Status.SAFE_PREFIX;
             }
             if (prefix.isEmpty()) {
-                if (attached) {
+                if (attached && tracking == null) {
                     // Active rocket thrust cannot be cancelled and cannot authorize landing.
-                    // When forward headings are blocked (wall/lava ahead), search lateral and
-                    // reverse airborne escape attitudes rather than going UNPROVEN under thrust.
+                    // When forward headings are blocked (wall/lava ahead) in static travel, search
+                    // lateral and reverse airborne escape attitudes rather than going UNPROVEN.
                     WaypointFlightTarget[] corridors = controlCorridor == null
                             ? new WaypointFlightTarget[] {null}
                             : new WaypointFlightTarget[] {controlCorridor, null};
@@ -664,7 +664,7 @@ public final class LocalGotoController implements AutoCloseable {
                             tracking == null ? ElytraFlightController.Phase.LANDING
                                     : ElytraFlightController.Phase.CRUISE);
                     var fallback = prepareEpisode(world, movement, source.state(), brake,
-                            false, false, RESERVE_TICKS, goal, tracking == null,
+                            attached, false, RESERVE_TICKS, goal, tracking == null,
                             tracking == null, controlCorridor, preserveFallMargin, validateRequest);
                     prefix = fallback.prefix();
                     reserve = fallback.reserve();
@@ -781,7 +781,11 @@ public final class LocalGotoController implements AutoCloseable {
         for (int rocketRebaseAttempt = 0; rocketRebaseAttempt < 3; rocketRebaseAttempt++) {
             if (!prefix.isEmpty() && rocket && rocketTransitionProof != null && rocketControls != null) {
                 var liveSource = FlightControlAdmission.snapshot(sync);
-                if (liveSource.tick() > source.tick() || !source.state().equals(provedRocketOrigin)) {
+                if (liveSource.tick() > source.tick()
+                        || !source.state().equals(provedRocketOrigin)
+                        || !liveSource.state().equals(provedRocketOrigin)
+                                && !liveSource.state().onGround()
+                                && liveSource.state().pose() == PlayerPose.GLIDING) {
                     // Admission replays every lifetime branch from the live body inside the
                     // published witness. A source-time or predicted-latency witness may not
                     // match that body, so re-prove the same fixed controls from it; no search,
@@ -878,6 +882,10 @@ public final class LocalGotoController implements AutoCloseable {
                             return;
                         }
                     }
+                } else if (rocket && rocketTransitionProof != null && rocketRebaseAttempt < 2
+                        && !prefix.isEmpty() && !sync.onGround.get() && sync.isGliding()
+                        && !FlightControlAdmission.snapshot(sync).state().equals(provedRocketOrigin)) {
+                    retryRocketRebase = true;
                 }
                 if (!retryRocketRebase) {
                     if (!prefix.isEmpty()) {
@@ -2202,7 +2210,8 @@ public final class LocalGotoController implements AutoCloseable {
                 // A truncated collision approach is not an arrival plan.
                 if (!landed && candidate.steps().size() < 40) continue;
                 Vector3d end = candidate.end().position();
-                double score = (landed ? 1000 : 0) - end.distance(goal)
+                double distance = end.distance(goal);
+                double score = (landed ? (distance <= 1.5 ? 1000 : -50) : 0) - distance
                         - candidate.end().velocity().length() * 2;
                 if (score > bestScore) {
                     bestScore = score;
