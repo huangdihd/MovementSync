@@ -48,36 +48,13 @@ final class InlandLaunchSearch {
     }
 
     private static final long SEARCH_BUDGET_SECONDS = 6;
+    private static final long IN_PLACE_RESERVE_SECONDS = 2;
 
     private static Result search(World world, Vector3d start, Vector3d goal,
             MovementParameters parameters, HazardRecovery.Context resources,
             Function<Vector3i, List<PathStep>> pathfinder) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SEARCH_BUDGET_SECONDS);
-        // Before walking elsewhere, check alternate launch headings right where the bot stands:
-        // a pillar or overhang directly toward the goal often leaves +/-45, +/-90 or 180 clear.
-        if (FlightHazards.safeLanding(world, start)) {
-            Vector3d directDelta = new Vector3d(goal).sub(start);
-            float directHere = (float) Math.toDegrees(Math.atan2(-directDelta.x, directDelta.z));
-            Vector3i originNode = new Vector3i((int) Math.floor(start.x),
-                    StandablePositionResolver.nodeY(start.y), (int) Math.floor(start.z));
-            for (float offset : new float[]{45, -45, 90, -90, 180}) {
-                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return null;
-                var proof = LowAltitudeFlightPlan.submitHeading(world,
-                        new PhysicsState(start, new Vector3d(), true), goal,
-                        parameters, resources, directHere + offset);
-                try {
-                    var plan = proof.get(remaining, TimeUnit.NANOSECONDS);
-                    if (LowAltitudeFlightPlan.usableLaunch(world,
-                            new PhysicsState(start, new Vector3d(), true), goal,
-                            parameters, resources, plan, proof.status()))
-                        return new Result(originNode, start, List.of(), plan.yaw());
-                } finally {
-                    if (!proof.isDone()) proof.cancel(true);
-                }
-            }
-        }
+        long inlandDeadline = deadline - TimeUnit.SECONDS.toNanos(IN_PLACE_RESERVE_SECONDS);
         // Sum nearby unsafe/unsupported directions. Ordering is only a heuristic, never a gate.
         Vector3d away = new Vector3d();
         for (int dx = -6; dx <= 6; dx += 2) for (int dz = -6; dz <= 6; dz += 2) {
@@ -110,7 +87,7 @@ final class InlandLaunchSearch {
         int attempts = 0;
         for (Candidate candidate : candidates) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            if (++attempts > TravelMovement.MAX_TAKEOFF_PATH_ATTEMPTS || System.nanoTime() >= deadline) break;
+            if (++attempts > TravelMovement.MAX_TAKEOFF_PATH_ATTEMPTS || System.nanoTime() >= inlandDeadline) break;
             List<PathStep> path = pathfinder.apply(candidate.node());
             Vector3i node = candidate.node();
             if (path == null || path.size() <= 1 || !path.get(path.size() - 1).getNode()
@@ -118,8 +95,8 @@ final class InlandLaunchSearch {
             Vector3d delta = new Vector3d(goal).sub(candidate.feet());
             float direct = (float) Math.toDegrees(Math.atan2(-delta.x, delta.z));
             for (float offset : new float[]{0, 90, -90, 180}) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return null;
+                long remaining = inlandDeadline - System.nanoTime();
+                if (remaining <= 0) break;
                 var proof = LowAltitudeFlightPlan.submitHeading(world,
                         new PhysicsState(candidate.feet(), new Vector3d(), true), goal,
                         parameters, resources, direct + offset);
@@ -129,6 +106,35 @@ final class InlandLaunchSearch {
                             new PhysicsState(candidate.feet(), new Vector3d(), true), goal,
                             parameters, resources, plan, proof.status()))
                         return new Result(new Vector3i(node), start, List.copyOf(path), plan.yaw());
+                } catch (TimeoutException ignored) {
+                    break;
+                } finally {
+                    if (!proof.isDone()) proof.cancel(true);
+                }
+            }
+        }
+        // When no walkable inland pad is available (e.g. a narrow Nether ledge or pillar
+        // where only the direct heading is blocked), check alternate headings in place.
+        if (FlightHazards.safeLanding(world, start)) {
+            Vector3d directDelta = new Vector3d(goal).sub(start);
+            float directHere = (float) Math.toDegrees(Math.atan2(-directDelta.x, directDelta.z));
+            Vector3i originNode = new Vector3i((int) Math.floor(start.x),
+                    StandablePositionResolver.nodeY(start.y), (int) Math.floor(start.z));
+            for (float offset : new float[]{45, -45, 90, -90, 180}) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return null;
+                var proof = LowAltitudeFlightPlan.submitHeading(world,
+                        new PhysicsState(start, new Vector3d(), true), goal,
+                        parameters, resources, directHere + offset);
+                try {
+                    var plan = proof.get(remaining, TimeUnit.NANOSECONDS);
+                    if (LowAltitudeFlightPlan.usableLaunch(world,
+                            new PhysicsState(start, new Vector3d(), true), goal,
+                            parameters, resources, plan, proof.status()))
+                        return new Result(originNode, start, List.of(), plan.yaw());
+                } catch (TimeoutException ignored) {
+                    return null;
                 } finally {
                     if (!proof.isDone()) proof.cancel(true);
                 }

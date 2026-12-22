@@ -12,12 +12,24 @@ import java.util.concurrent.TimeUnit;
 
 /** Pure worker planning. Owners publish results only inside their navigation-generation guard. */
 final class LowAltitudeFlightPlan {
-    private static final ExecutorService WORKER = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(2), runnable -> {
+    private static final ThreadPoolExecutor WORKER = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(8), runnable -> {
         Thread thread = new Thread(runnable, "low-altitude-flight-planner");
         thread.setDaemon(true);
         return thread;
     });
+    private static final java.util.concurrent.ConcurrentHashMap<java.util.concurrent.FutureTask<?>, World> ACTIVE_JOBS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void cancelOtherWorldJobs(World world) {
+        ACTIVE_JOBS.forEach((job, jobWorld) -> {
+            if (jobWorld != world) {
+                job.cancel(true);
+                WORKER.remove(job);
+                ACTIVE_JOBS.remove(job);
+            }
+        });
+    }
 
     record Result(WaypointFlightTarget route, Vector3d origin, Vector3d destination, float yaw, float pitch,
                   xin.bbtt.flight.LocalGotoController.PreparedLaunch preparedLaunch) {
@@ -134,6 +146,9 @@ final class LowAltitudeFlightPlan {
             result.finish(null, Status.INVALID_COORDINATES);
             return result;
         }
+        cancelOtherWorldJobs(world);
+        @SuppressWarnings("unchecked")
+        final java.util.concurrent.FutureTask<Void>[] jobRef = new java.util.concurrent.FutureTask[1];
         java.util.concurrent.FutureTask<Void> job = new java.util.concurrent.FutureTask<>(() -> {
             try {
                 Vector3d delta = new Vector3d(goal).sub(state.position());
@@ -180,16 +195,30 @@ final class LowAltitudeFlightPlan {
                         : route.partial() ? Status.PARTIAL : Status.COMPLETE);
             } catch (RuntimeException failure) {
                 result.finish(null, Status.FAILED);
+            } finally {
+                if (jobRef[0] != null) ACTIVE_JOBS.remove(jobRef[0]);
             }
             return null;
         });
+        jobRef[0] = job;
+        ACTIVE_JOBS.put(job, world);
         result.whenComplete((value, error) -> {
-            if (result.isCancelled()) job.cancel(true);
+            if (result.isCancelled()) {
+                job.cancel(true);
+                WORKER.remove(job);
+                ACTIVE_JOBS.remove(job);
+            }
         });
         try {
             WORKER.execute(job);
         } catch (java.util.concurrent.RejectedExecutionException busy) {
-            result.finish(null, Status.BUSY);
+            WORKER.purge();
+            try {
+                WORKER.execute(job);
+            } catch (java.util.concurrent.RejectedExecutionException stillBusy) {
+                ACTIVE_JOBS.remove(job);
+                result.finish(null, Status.BUSY);
+            }
         }
         return result;
     }
@@ -200,31 +229,55 @@ final class LowAltitudeFlightPlan {
             PhysicsState state, Vector3d goal, MovementParameters parameters, HazardRecovery.Context context) {
         var result = new CompletableFuture<Result>();
         Vector3d aim = new Vector3d(goal);
-        try {
-            WORKER.execute(() -> {
-                try {
-                    Vector3d delta = new Vector3d(aim).sub(state.position());
-                    float yaw = (float) Math.toDegrees(Math.atan2(-delta.x, delta.z));
-                    PhysicsState launch = deployment(world, state, parameters, yaw, 0);
-                    if (launch == null) { result.complete(null); return; }
-                    var firstGlide = new GlidingPhysics(yaw, 0, false, PlayerInput.NONE, parameters)
-                            .step(world, launch, PlayerPose.HALF_WIDTH, PlayerPose.STANDING.height());
-                    if (firstGlide.onGround() || !FlightHazards.safeTravel(world, launch, firstGlide)) {
-                        result.complete(null);
-                        return;
-                    }
-                    // The pursuit corridor keeps the steering reserve above the entity's feet.
-                    var route = LowAltitudePlanner.planPursuit(world, launch, aim, parameters, context);
-                    var prepared = route == null ? null : xin.bbtt.flight.LocalGotoController.prepareLaunch(
-                            world, parameters, state(firstGlide), route, aim, yaw, 0, context);
-                    result.complete(prepared == null ? null
-                            : new Result(route, state.position(), aim, yaw, 0, prepared));
-                } catch (RuntimeException failure) {
+        cancelOtherWorldJobs(world);
+        @SuppressWarnings("unchecked")
+        final java.util.concurrent.FutureTask<Void>[] jobRef = new java.util.concurrent.FutureTask[1];
+        java.util.concurrent.FutureTask<Void> job = new java.util.concurrent.FutureTask<>(() -> {
+            try {
+                Vector3d delta = new Vector3d(aim).sub(state.position());
+                float yaw = (float) Math.toDegrees(Math.atan2(-delta.x, delta.z));
+                PhysicsState launch = deployment(world, state, parameters, yaw, 0);
+                if (launch == null || Thread.currentThread().isInterrupted()) { result.complete(null); return null; }
+                var firstGlide = new GlidingPhysics(yaw, 0, false, PlayerInput.NONE, parameters)
+                        .step(world, launch, PlayerPose.HALF_WIDTH, PlayerPose.STANDING.height());
+                if (firstGlide.onGround() || !FlightHazards.safeTravel(world, launch, firstGlide)
+                        || Thread.currentThread().isInterrupted()) {
                     result.complete(null);
+                    return null;
                 }
-            });
+                // The pursuit corridor keeps the steering reserve above the entity's feet.
+                var route = LowAltitudePlanner.planPursuit(world, launch, aim, parameters, context);
+                var prepared = route == null || Thread.currentThread().isInterrupted() ? null
+                        : xin.bbtt.flight.LocalGotoController.prepareLaunch(
+                                world, parameters, state(firstGlide), route, aim, yaw, 0, context);
+                result.complete(prepared == null ? null
+                        : new Result(route, state.position(), aim, yaw, 0, prepared));
+            } catch (RuntimeException failure) {
+                result.complete(null);
+            } finally {
+                if (jobRef[0] != null) ACTIVE_JOBS.remove(jobRef[0]);
+            }
+            return null;
+        });
+        jobRef[0] = job;
+        ACTIVE_JOBS.put(job, world);
+        result.whenComplete((value, error) -> {
+            if (result.isCancelled()) {
+                job.cancel(true);
+                WORKER.remove(job);
+                ACTIVE_JOBS.remove(job);
+            }
+        });
+        try {
+            WORKER.execute(job);
         } catch (java.util.concurrent.RejectedExecutionException busy) {
-            result.complete(null);
+            WORKER.purge();
+            try {
+                WORKER.execute(job);
+            } catch (java.util.concurrent.RejectedExecutionException stillBusy) {
+                ACTIVE_JOBS.remove(job);
+                result.complete(null);
+            }
         }
         return result;
     }
