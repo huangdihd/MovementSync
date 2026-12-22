@@ -2260,6 +2260,8 @@ public final class LocalGotoController implements AutoCloseable {
         return true;
     }
 
+    private record ArrivalStageOne(List<FlightControlAdmission.Step> steps, boolean landed) {}
+
     /** Fixed, bounded arrival candidates; only exact terminal replay may admit ground contact. */
     static List<FlightControlAdmission.Step> arrival(World world, MovementParameters movement,
             PhysicsState state, Vector3d goal, boolean attached, float fallbackHeading) {
@@ -2267,13 +2269,24 @@ public final class LocalGotoController implements AutoCloseable {
         float forward = heading(state.position(), goal, fallbackHeading);
         List<FlightControlAdmission.Step> best = List.of();
         double bestScore = Double.NEGATIVE_INFINITY;
+        boolean foundPreciseLanding = false;
+        boolean foundOuterLanding = false;
+        var stageOne = new ArrayList<ArrivalStageOne>();
+        int nonLandingStageOneMinimum = RESERVE_TICKS + RESERVE_TICKS + HANDOFF_BRIDGE_TICKS;
         for (float turn : new float[]{0, -30, 30, -90, 90, 180}) {
+            boolean allowStageOneTurn = turn == 0 || turn == -30 || turn == 30 || turn == 180;
             for (float pitch : new float[]{-60, -30, -15, 0, 10, 20, 40, 60, 85}) {
                 var control = new ElytraFlightController.Decision(forward + turn, pitch, false,
                         ElytraFlightController.Phase.LANDING);
                 var candidate = replay(world, movement, state, control, false, 40, goal, true);
                 if (candidate.steps().isEmpty()) continue;
                 boolean landed = normalLanding(world, candidate.end(), goal);
+                if (allowStageOneTurn
+                        && (pitch == -60 || pitch == -30 || pitch == 0 || pitch == 20 || pitch == 40)
+                        && (landed && candidate.steps().size() > 1
+                                || candidate.steps().size() >= nonLandingStageOneMinimum)) {
+                    stageOne.add(new ArrivalStageOne(candidate.steps(), landed));
+                }
                 // A constant turn away from the goal is useful only when this exact replay
                 // closes on the goal. Publishing its unfinished prefix under receding-horizon
                 // replanning repeatedly restarts the brake and can fly back off safe support.
@@ -2282,12 +2295,47 @@ public final class LocalGotoController implements AutoCloseable {
                 if (!landed && candidate.steps().size() < 40) continue;
                 Vector3d end = candidate.end().position();
                 double distance = end.distance(goal);
-                double score = (landed ? (distance <= 1.5 ? 1500 : 1000) : 0) - distance
+                if (landed) {
+                    if (distance <= 1.5) foundPreciseLanding = true;
+                    else foundOuterLanding = true;
+                }
+                double score = (landed ? (distance <= 1.5 ? 2000 : 1000) : 0) - distance
                         - candidate.end().velocity().length() * 2;
                 if (score > bestScore) {
                     bestScore = score;
                     best = List.copyOf(candidate.steps().subList(0, Math.min(HORIZON, candidate.steps().size())));
                 }
+            }
+        }
+        // When no single constant attitude lands within 1.5 blocks, search a bounded two-stage
+        // transition whose first stage retains a full admission horizon (terminal or 6+6+1).
+        if (!foundPreciseLanding && !stageOne.isEmpty()
+                && (foundOuterLanding || state.position().distance(goal) <= 16)) {
+            for (int k = 1; k <= RESERVE_TICKS; k++) {
+                boolean foundAtK = false;
+                for (var first : stageOne) {
+                    if (k >= first.steps().size()) continue;
+                    PhysicsState mid = first.steps().get(k).expected();
+                    float midForward = heading(mid.position(), goal, fallbackHeading);
+                    for (float turn2 : new float[]{0, 180}) {
+                        for (float pitch2 : new float[]{-60, -30, -15, 0, 10, 20, 40}) {
+                            var control2 = new ElytraFlightController.Decision(midForward + turn2, pitch2,
+                                    false, ElytraFlightController.Phase.LANDING);
+                            var second = replay(world, movement, mid, control2, false, 40 - k, goal, true);
+                            if (second.steps().isEmpty() || !normalLanding(world, second.end(), goal)) continue;
+                            double distance = second.end().position().distance(goal);
+                            if (distance > 1.5) continue;
+                            foundAtK = true;
+                            double score = 1500 - distance - second.end().velocity().length() * 2;
+                            if (score > bestScore) {
+                                bestScore = score;
+                                best = List.copyOf(first.steps().subList(0,
+                                        Math.min(HORIZON, first.steps().size())));
+                            }
+                        }
+                    }
+                }
+                if (foundAtK) break;
             }
         }
         return best;
