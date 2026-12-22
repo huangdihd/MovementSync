@@ -201,6 +201,7 @@ final class LowAltitudeLavaTravelIntegrationTest extends ElytraCommandTestSuppor
                 movementSync.velocity.set(next.velocity());
                 movementSync.onGround.set(next.onGround());
                 movementSync.fallDistance.set(next.fallDistance());
+                movementSync.completePhysicsStep();
                 pose = pose.afterTravel(world, p, gliding, false, input.sneak());
                 if (rocketTicks > 0 && --rocketTicks == 0) world.getEntities().remove(ROCKET_ID);
                 if (gliding && next.onGround()) {

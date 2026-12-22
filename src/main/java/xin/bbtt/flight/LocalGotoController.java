@@ -2211,7 +2211,7 @@ public final class LocalGotoController implements AutoCloseable {
                 if (!landed && candidate.steps().size() < 40) continue;
                 Vector3d end = candidate.end().position();
                 double distance = end.distance(goal);
-                double score = (landed ? (distance <= 1.5 ? 1000 : -50) : 0) - distance
+                double score = (landed ? (distance <= 1.5 ? 1500 : 1000) : 0) - distance
                         - candidate.end().velocity().length() * 2;
                 if (score > bestScore) {
                     bestScore = score;
