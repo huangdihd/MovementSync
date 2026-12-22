@@ -185,6 +185,57 @@ class FollowMovementTest extends ElytraCommandTestSupport {
         assertNull(movementSync.getGotoRecovery().getTask());
     }
 
+    @Test void earlyTouchdownRetriesFlightWithoutPlanningLongWalk() throws Exception {
+        var entity = installTarget(false);
+        var follow = new FollowMovement(99, 8, false, movementSync.beginNavigationRequest());
+        follow.init();
+        for (int tick = 0; tick < 10; tick++) {
+            entity.move(new Vector3d(-.8, 0, 0));
+            follow.onTick();
+        }
+        assertInstanceOf(ElytraFlyMovement.class, child(follow));
+        ((ElytraFlyMovement) child(follow)).setFinished(true);
+        movementSync.onGround.set(true);
+        movementSync.setGliding(false);
+        entity.move(new Vector3d(-.8, 0, 0));
+
+        follow.onTick();
+
+        var attempted = FollowMovement.class.getDeclaredField("walkingPlanAttempted");
+        attempted.setAccessible(true);
+        assertFalse(attempted.getBoolean(follow), "a fast target must not trigger an immediate ground search");
+        assertFalse(child(follow) instanceof xin.bbtt.movements.PathMovement);
+        for (int tick = 0; tick < 2; tick++) {
+            entity.move(new Vector3d(-.8, 0, 0));
+            follow.onTick();
+            assertFalse(child(follow) instanceof xin.bbtt.movements.PathMovement);
+        }
+        assertInstanceOf(ElytraFlyMovement.class, child(follow), "the next launch resumes pursuit");
+    }
+
+    @Test void airborneFailureRetriesPursuitInsteadOfSafeLanding() throws Exception {
+        var entity = installTarget(false);
+        var follow = new FollowMovement(99, 8, false, movementSync.beginNavigationRequest());
+        follow.init();
+        for (int tick = 0; tick < 10; tick++) {
+            entity.move(new Vector3d(-.8, 0, 0));
+            follow.onTick();
+        }
+        assertInstanceOf(ElytraFlyMovement.class, child(follow));
+        ((ElytraFlyMovement) child(follow)).setFinished(true);
+        movementSync.onGround.set(false);
+        movementSync.setGliding(true);
+        entity.move(new Vector3d(-.8, 0, 0));
+        follow.onTick();
+        entity.move(new Vector3d(-.8, 0, 0));
+        follow.onTick();
+
+        var flight = assertInstanceOf(ElytraFlyMovement.class, child(follow));
+        var followOwned = ElytraFlyMovement.class.getDeclaredField("followOwned");
+        followOwned.setAccessible(true);
+        assertTrue(followOwned.getBoolean(flight), "an interrupted pursuit must not become a safe-landing leg");
+    }
+
     @Test void inheritedGlideEntersFlightWithoutGroundPreparation() throws Exception {
         installTarget(true);
         movementSync.onGround.set(false);

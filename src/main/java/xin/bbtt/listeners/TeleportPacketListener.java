@@ -59,6 +59,22 @@ public class TeleportPacketListener extends SessionAdapter {
         TeleportEvent teleportEvent = new TeleportEvent(playerPositionPacket.getId(), position);
         Bot.INSTANCE.getPluginManager().events().callEvent(teleportEvent);
         if (teleportEvent.isDefaultActionCancelled()) return false;
+        if (!firstPosition) MovementSync.getLogger().warn(
+                "Authoritative position correction: id={}, relatives={}, beforePosition={}, beforeVelocity={}, "
+                + "beforeYaw={}, beforePitch={}, correctedPosition={}, correctedVelocity={}, correctedYaw={}, "
+                + "correctedPitch={}, gliding={}, onGround={}, lastPhysicsTick={}",
+                playerPositionPacket.getId(), relatives, current, MovementSync.INSTANCE.velocity.get(),
+                currentYaw, currentPitch, position, velocity, yaw, pitch,
+                MovementSync.INSTANCE.isGliding(), MovementSync.INSTANCE.onGround.get(),
+                MovementSync.INSTANCE.getLastFlightTick());
+        // Match LandingMemory's pre-packet one-tick tolerance. Retire async publication
+        // rights under this same lock, before acknowledgement or any corrected-state reader.
+        // Ordinary reconciliation (including plausible fast flight) retains its epoch.
+        if (current.distance(position) > Math.max(8.0, MovementSync.INSTANCE.velocity.get().length() + 2.0))
+            MovementSync.INSTANCE.invalidateFlightControls();
+        MovementSync.INSTANCE.invalidateFlightTickContinuity();
+        MovementSync.INSTANCE.getLandingMemory().authoritativeCorrection(
+                current, position, MovementSync.INSTANCE.velocity.get());
         MovementSync.INSTANCE.position.set(position);
         MovementSync.INSTANCE.pitch.set(pitch);
         MovementSync.INSTANCE.yaw.set(yaw);

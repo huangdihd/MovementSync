@@ -25,9 +25,10 @@ public class updateMotionTask implements Runnable {
         if (session != null && session.isConnected()) session.send(packet);
     }
 
-    private static final double PLAYER_HALF_WIDTH = (double) 0.6f / 2;
+    private static final double PLAYER_HALF_WIDTH = xin.bbtt.physics.PlayerPose.HALF_WIDTH;
     private PlayerInput lastInput = PlayerInput.NONE;
     private boolean lastSprinting;
+    private boolean deploymentDeferred;
     private int jumpCooldown;
     private xin.bbtt.physics.PlayerPose pose = xin.bbtt.physics.PlayerPose.STANDING;
 
@@ -76,7 +77,7 @@ public class updateMotionTask implements Runnable {
     }
 
     private BodyDimensions getBodyDimensions() {
-        double halfWidth = 0.299; // Preserve riding fallback and gliding dimensions.
+        double halfWidth = 0.299; // Preserve the unknown-vehicle riding fallback.
         double height = 1.8;
 
         if (MovementSync.INSTANCE.isRiding()) {
@@ -86,18 +87,14 @@ public class updateMotionTask implements Runnable {
                 height = vehicle.getHeight();
             }
         } else if (MovementSync.INSTANCE.isGliding()) {
-            height = 0.6;
+            // PlayerEntity's FALL_FLYING dimensions are floats, not an inset box.
+            halfWidth = PLAYER_HALF_WIDTH;
+            height = xin.bbtt.physics.PlayerPose.GLIDING.height();
         } else {
             halfWidth = PLAYER_HALF_WIDTH;
-            Object pose = MovementSync.INSTANCE.getSelfMetadata().get("pose");
-            if (pose != null) {
-                String poseName = pose.toString();
-                if (poseName.contains("SNEAKING")) {
-                    height = 1.5;
-                } else if (poseName.contains("SWIMMING") || poseName.contains("FALL_FLYING")) {
-                    height = 0.6;
-                }
-            }
+            // Collision and travel must use the same locally resolved pose.
+            // Metadata may still describe standing while the client is crawling.
+            height = pose.height();
         }
 
         return new BodyDimensions(halfWidth, height);
@@ -113,20 +110,35 @@ public class updateMotionTask implements Runnable {
     @Override
     public void run() {
         if (!Bot.INSTANCE.isRunning() || !MovementSync.INSTANCE.getGotoRecovery().hasPosition()) return;
+        var session = Bot.INSTANCE.getSession();
+        if (session == null || !session.isConnected()) return;
 
         // A start request must not change flight physics or enqueue its action
         // between this tick's input snapshot and movement/tick-end packets.
         synchronized (MovementSync.INSTANCE) {
             try {
+                MovementSync.INSTANCE.beginPhysicsTickState();
                 tick();
             } catch (RuntimeException error) {
                 // scheduleAtFixedRate silently cancels a task that throws; keep ticking.
                 MovementSync.getLogger().error("Physics tick failed", error);
             } finally {
-                // Close the same atomic packet batch, including on failure.
-                sendIfConnected(
-                    org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundClientTickEndPacket.INSTANCE);
+                MovementSync.INSTANCE.endPhysicsTickState();
+                // Close the same atomic packet batch, including on failure. A transient send
+                // failure must not escape scheduleAtFixedRate and cancel all future ticks.
+                try {
+                    sendIfConnected(
+                        org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundClientTickEndPacket.INSTANCE);
+                } catch (RuntimeException error) {
+                    MovementSync.getLogger().warn("Client tick-end send failed", error);
+                }
             }
+        }
+        // A movement the tick decided to start is added only now, outside the tick monitor.
+        try {
+            MovementSync.INSTANCE.startMovementsAfterTick();
+        } catch (RuntimeException error) {
+            MovementSync.getLogger().error("Deferred movement start failed", error);
         }
         // Lock order is navigation lock, then MovementSync: movement threads hold the navigation
         // lock while they start a glide, so goto recovery must not run under the tick monitor.
@@ -171,7 +183,14 @@ public class updateMotionTask implements Runnable {
 
         Vector3d position = new Vector3d(MovementSync.INSTANCE.position.get());
 
-        PlayerInput input = MovementSync.INSTANCE.snapshotInput();
+        // Admit controls before observing rotation,
+        // input or action packets. Embedded physics drivers share this boundary.
+        boolean consumeDeferredDeployment = deploymentDeferred
+                && MovementSync.INSTANCE.hasQueuedGlideDeployment();
+        deploymentDeferred = false;
+        PlayerInput input = consumeDeferredDeployment
+                ? MovementSync.INSTANCE.snapshotDeferredDeploymentInput()
+                : MovementSync.INSTANCE.snapshotInput();
         xin.bbtt.physics.MovementParameters parameters = MovementSync.INSTANCE.getMovementParameters();
         if (input.sprint() && !parameters.canSprint()) {
             input = new PlayerInput(input.forward(), input.backward(), input.left(), input.right(),
@@ -195,9 +214,14 @@ public class updateMotionTask implements Runnable {
         java.util.List<Packet> actions = new java.util.ArrayList<>();
         java.util.List<Packet> deferredActions = new java.util.ArrayList<>();
         boolean releaseBeforeDeployment = false;
+        boolean retryDeployment = false;
         boolean deploying = false;
         Packet queuedAction;
         while ((queuedAction = MovementSync.INSTANCE.pollBeforeMovementPacket()) != null) {
+            if (retryDeployment) {
+                deferredActions.add(queuedAction);
+                continue;
+            }
             if (queuedAction instanceof ServerboundPlayerCommandPacket command
                     && command.getState() == PlayerState.START_ELYTRA_FLYING) {
                 if (lastInput.jump()) {
@@ -206,20 +230,43 @@ public class updateMotionTask implements Runnable {
                     MovementSync.INSTANCE.setGliding(false);
                     input = input.withJump(false);
                 } else {
-                    deploying = true;
-                    MovementSync.INSTANCE.setGliding(true);
-                    input = input.withJump(true);
-                    sendIfConnected(queuedAction);
+                    var dispatch = MovementSync.INSTANCE.sendBeforeMovementPacket(queuedAction, queuedAction);
+                    if (dispatch == MovementSync.BeforeMovementDispatch.SENT) {
+                        deploying = true;
+                        MovementSync.INSTANCE.setGliding(true);
+                        input = input.withJump(true);
+                    } else if (dispatch == MovementSync.BeforeMovementDispatch.RETRY) {
+                        retryDeployment = true;
+                        deferredActions.add(queuedAction);
+                    }
                 }
             } else {
                 actions.add(queuedAction);
             }
         }
-        if (releaseBeforeDeployment) {
+        if (releaseBeforeDeployment || retryDeployment) {
+            deploymentDeferred = releaseBeforeDeployment;
             deferredActions.addAll(actions);
             actions.clear();
             for (Packet action : deferredActions) MovementSync.INSTANCE.queueBeforeMovement(action);
         }
+        if (deploying) {
+            // Deployment requires its jump edge; inventory UI input must be neutral.
+            // Serialize them instead of publishing contradictory controls in one tick.
+            for (var iterator = actions.iterator(); iterator.hasNext();) {
+                Packet action = iterator.next();
+                if (action instanceof org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.inventory.ServerboundContainerClickPacket) {
+                    MovementSync.INSTANCE.queueBeforeMovement(action);
+                    iterator.remove();
+                }
+            }
+        }
+        // Inventory UI operations release movement keys, including planning's ledge
+        // sneak. Publish the release before the click and use it for this same travel
+        // step; leave the owner's request intact for the next non-inventory tick.
+        if (actions.stream().anyMatch(action -> action instanceof
+                org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.inventory.ServerboundContainerClickPacket))
+            input = PlayerInput.NONE;
         if (!input.equals(lastInput)) {
             sendIfConnected(new ServerboundPlayerInputPacket(
                     input.forward(), input.backward(), input.left(), input.right(), input.jump(), input.sneak(), input.sprint()));
@@ -232,18 +279,31 @@ public class updateMotionTask implements Runnable {
                     : PlayerState.STOP_SPRINTING));
             lastSprinting = input.sprint();
         }
-        for (Packet action : actions) {
+        for (int index = 0; index < actions.size(); index++) {
+            Packet queued = actions.get(index);
+            Packet outbound = queued;
             // Steering can change after a rocket is queued. Use the rotation of
             // the tick that actually sends it, not the request thread's snapshot.
-            if (action instanceof org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundUseItemPacket useItem) {
-                action = useItem.withYRot(tickYaw).withXRot(tickPitch);
+            if (queued instanceof org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundUseItemPacket useItem) {
+                outbound = useItem.withYRot(tickYaw).withXRot(tickPitch);
             }
-            sendIfConnected(action);
+            var dispatch = MovementSync.INSTANCE.sendBeforeMovementPacket(queued, outbound);
+            if (dispatch == MovementSync.BeforeMovementDispatch.RETRY) {
+                for (int retry = index; retry < actions.size(); retry++)
+                    MovementSync.INSTANCE.queueBeforeMovement(actions.get(retry));
+                break;
+            }
         }
         Vector3d initialVelocity = MovementSync.INSTANCE.velocity.get();
         Vector3d velocity = new Vector3d(initialVelocity);
         // PlayerEntity.tick updates pose after travel: deployment still uses the standing box.
         BodyDimensions dimensions = deploying ? new BodyDimensions(PLAYER_HALF_WIDTH, (double) 1.8f) : getBodyDimensions();
+        // ClientPlayerEntity.tickMovement pushes the body out of blocks before LivingEntity travel.
+        // Applied to glides only: Grim widens its tolerance for the push rather than requiring it,
+        // and walking keeps its established handling of partial blocks such as doors in its column.
+        if (MovementSync.INSTANCE.isGliding())
+            velocity = xin.bbtt.physics.PushOutOfBlocks.apply(MovementSync.INSTANCE.getWorld(), position, velocity,
+                    dimensions.halfWidth(), dimensions.height());
         boolean gliding = MovementSync.INSTANCE.isGliding();
         if (jumpCooldown > 0) jumpCooldown--;
         if (!input.jump()) jumpCooldown = 0;
@@ -251,6 +311,9 @@ public class updateMotionTask implements Runnable {
         if (!gliding && input.jump() && jumpAllowed && MovementSync.INSTANCE.onGround.get()) {
             jumpCooldown = 10;
         }
+        // LivingEntity.travelGliding: a ladder or scaffolding at the feet stops the glide on the client too.
+        boolean glideClimb = gliding
+                && xin.bbtt.physics.EnvironmentalPhysics.climbingWhileGliding(MovementSync.INSTANCE.getWorld(), position);
         PhysicsStepper physics = gliding
                 ? new GlidingPhysics(tickYaw, tickPitch,
                         MovementSync.INSTANCE.hasAttachedFirework(), input, parameters)
@@ -270,8 +333,11 @@ public class updateMotionTask implements Runnable {
         if (gliding) {
             MovementSync.INSTANCE.velocity.set(velocity);
             MovementSync.INSTANCE.onGround.set(result.onGround());
-            // Client tickGliding does not clear flight on contact. Keep flight travel
-            // until authoritative shared_flags metadata clears the gliding bit.
+            // Verified against Mojang 1.21.11 client + mappings: LivingEntity.updateFallFlying
+            // (chl.fT, source lines 3215-3239) gates flag clearance on !level.isClientSide.
+            // LocalPlayer's post-travel onGround check clears abilities.flying, NOT glide.
+            // Keep flight travel until shared_flags metadata clears the gliding bit.
+            if (glideClimb) MovementSync.INSTANCE.setGliding(false);
         } else {
             // Identity CAS preserves even a concurrent same-valued write by a legacy action.
             // If another writer wins, its complete velocity takes priority over this tick's drag.
@@ -282,7 +348,15 @@ public class updateMotionTask implements Runnable {
         MovementSync.INSTANCE.position.set(position);
         MovementSync.INSTANCE.applyPersistentGazeIfIdle();
 
+        MovementSync.INSTANCE.completePhysicsStep(new MovementSync.FlightTickTrace(
+                new Vector3d(position), new Vector3d(velocity), result.onGround(), collidedX, collidedZ,
+                gliding, MovementSync.INSTANCE.hasAttachedFirework(), tickYaw, tickPitch, input, result.fallDistance()));
         boolean horizontalCollision = collidedX || collidedZ;
+        if (gliding && horizontalCollision && !lastHorizontalCollision) {
+            MovementSync.getLogger().warn("Glide horizontal collision: position={}, velocity={}, collidedX={}, collidedZ={}, yaw={}, pitch={}, attachedRocket={}",
+                    position, velocity, collidedX, collidedZ, tickYaw, tickPitch,
+                    MovementSync.INSTANCE.hasAttachedFirework());
+        }
         // ClientPlayerEntity.sendMovementPackets repeats the position every 20 ticks while
         // standing still; servers and anti-cheats use it to resolve pending corrections.
         boolean positionChanged = !lastPos.equals(position) || ++ticksSincePositionPacket >= 20;

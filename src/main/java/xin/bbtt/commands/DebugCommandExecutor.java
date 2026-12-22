@@ -10,6 +10,36 @@ import xin.bbtt.movement.Movement;
 public class DebugCommandExecutor extends CommandExecutor {
     @Override
     public void onCommand(Command command, String label, String[] args) {
+        // Field diagnostics for the flight rework: "debug shadow on|off" logs the
+        // look-ahead solver's shadow decision next to the legacy one; controls are unchanged.
+        if (args.length == 2 && args[0].equalsIgnoreCase("shadow")) {
+            boolean enabled = args[1].equalsIgnoreCase("on");
+            MovementSync.INSTANCE.getFlightScopeRouter().setShadowEnabled(enabled);
+            MovementSync.getLogger().info("Shadow flight diagnostics {}", enabled ? "enabled" : "disabled");
+            return;
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("localgoto")) {
+            if (!args[1].equalsIgnoreCase("on") && !args[1].equalsIgnoreCase("off")) {
+                MovementSync.getLogger().info("Usage: debug localgoto on|off");
+                return;
+            }
+            boolean enabled = args[1].equalsIgnoreCase("on");
+            MovementSync.INSTANCE.getFlightScopeRouter().setLocalGotoEnabled(enabled);
+            MovementSync.INSTANCE.invalidateFlightControls();
+            MovementSync.getLogger().info("Local goto controller {}", enabled ? "enabled" : "disabled");
+            return;
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("localfollow")) {
+            if (!args[1].equalsIgnoreCase("on") && !args[1].equalsIgnoreCase("off")) {
+                MovementSync.getLogger().info("Usage: debug localfollow on|off");
+                return;
+            }
+            boolean enabled = args[1].equalsIgnoreCase("on");
+            MovementSync.INSTANCE.getFlightScopeRouter().setLocalFollowEnabled(enabled);
+            MovementSync.INSTANCE.invalidateFlightControls();
+            MovementSync.getLogger().info("Local follow controller {}", enabled ? "enabled" : "disabled");
+            return;
+        }
         var pos = MovementSync.INSTANCE.position.get();
         var vel = MovementSync.INSTANCE.velocity.get();
         var ctrl = MovementSync.INSTANCE.getMovementController();

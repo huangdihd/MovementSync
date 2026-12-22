@@ -12,6 +12,9 @@ import xin.bbtt.world.World;
 /** Bounded trajectory steering. The caller owns rocket lifetime and flight lifecycle. */
 final class FlightSelector {
     private static final int HORIZON = 24;
+    // Receding-horizon corridor steering: six travel ticks covers several decision
+    // updates without forcing a single constant heading through a future bend.
+    private static final int LOW_HORIZON = 6;
     private final VanillaGlideMode mode;
     private final java.util.List<FlightMode> modes;
     private final FlightSafety safety;
@@ -45,6 +48,8 @@ final class FlightSelector {
 
     public Decision decide(World world, PhysicsState state, float yaw, float pitch,
             boolean attached, FlightTarget destination, int fireworks, double radius) {
+        if (destination instanceof WaypointFlightTarget route)
+            return decideLow(world, state, yaw, pitch, attached, route, fireworks, radius);
         Vector3d target = destination.aim(state);
         Objects.requireNonNull(world, "world");
         Objects.requireNonNull(state, "state");
@@ -107,6 +112,163 @@ final class FlightSelector {
         }
         if (best == null) throw new IllegalStateException("No collision-free flight trajectory");
         return best;
+    }
+
+    /** Corridor steering is isolated so fixed-target arithmetic stays untouched. */
+    private Decision decideLow(World world, PhysicsState state, float yaw, float pitch,
+            boolean attached, WaypointFlightTarget route, int fireworks, double radius) {
+        return decideLow(world, state, yaw, pitch, attached, route, fireworks, radius, decision -> true);
+    }
+
+    Decision decideLow(World world, PhysicsState state, float yaw, float pitch,
+            boolean attached, WaypointFlightTarget route, int fireworks, double radius,
+            java.util.function.Predicate<Decision> allowed) {
+        // Count-only legacy callers supply a finite inventory of ordinary flight=1 rockets.
+        int[] flights = new int[Math.max(0, fireworks)];
+        java.util.Arrays.fill(flights, 1);
+        return decideLow(world, state, yaw, pitch, attached, route, fireworks, radius,
+                new HazardRecovery.Context(flights, 0, attached, null), allowed);
+    }
+
+    Decision decideLow(World world, PhysicsState state, float yaw, float pitch,
+            boolean attached, WaypointFlightTarget route, int fireworks, double radius,
+            HazardRecovery.Context context, java.util.function.Predicate<Decision> allowed) {
+        Objects.requireNonNull(world, "world");
+        Objects.requireNonNull(state, "state");
+        if (!state.position().isFinite() || !state.velocity().isFinite()
+                || !Float.isFinite(yaw) || !Float.isFinite(pitch)
+                || !Double.isFinite(radius) || radius <= 0 || fireworks < 0)
+            throw new IllegalArgumentException("Flight inputs must be finite, radius positive and fireworks nonnegative");
+        if (state.onGround()) return new Decision(normalize(yaw), 0, false, Phase.LANDED);
+        // A completed worker route is geometry, not a timed reference. Reject a
+        // drifted starting state before considering terminal braking or rockets;
+        // emergency recovery remains the caller's separate safe fallback.
+        if (!route.reconcile(world, state))
+            throw new IllegalStateException("No safe low-altitude trajectory: current state outside corridor");
+        route.advance(world, state, movement);
+        Vector3d target = route.aim(state);
+        float heading = LowAltitudePlanner.yaw(new Vector3d(target).sub(state.position()));
+        boolean terminal = route.landed() && !route.pursuit()
+                && state.position().distance(target) <= radius + state.velocity().length() * HORIZON;
+        record Ranked(Decision decision, FlightTrajectory trajectory, double score) {}
+        var ranked = new java.util.ArrayList<Ranked>();
+        var candidates = new java.util.ArrayList<>(mode.candidates(yaw, heading,
+                !terminal && !attached && context.cooldownTicks() == 0
+                        && context.rocketFlightDurations().length > 0, false));
+        if (terminal) {
+            // Brake against momentum, which need not point along the route. These
+            // controls receive exactly the same collision and recovery proofs.
+            float brakingYaw = LowAltitudePlanner.yaw(new Vector3d(state.velocity()).negate());
+            candidates.addAll(mode.candidates(yaw, brakingYaw, false, false));
+            // Unlike cancellation (which freezes controls), a closed-loop final
+            // approach can pitch down to shed altitude while an attached rocket
+            // is still running. Never bypass the safe-touchdown/recovery checks.
+            for (float offset : YAW_OFFSETS) {
+                float approachYaw = yaw + normalize(heading + offset - yaw);
+                for (float approachPitch : new float[] {20, 30, 45, 60})
+                    candidates.add(new FlightMode.Candidate(mode, approachYaw, approachPitch, false));
+            }
+        }
+        for (FlightMode.Candidate candidate : candidates) {
+            boolean boosted = attached || candidate.firework();
+            var checked = safety.simulate(world, state,
+                    mode.stepper(candidate.yaw(), candidate.pitch(), boosted), LOW_HORIZON,
+                    candidate.yaw(), candidate.pitch(), boosted, false);
+            if (checked.terminalImpact() != null && (checked.terminalImpact().unknown()
+                    || checked.terminalImpact().raw() > 0)) continue;
+            var trajectory = checked.trajectory();
+            if (!route.accepts(trajectory)) continue;
+            boolean valid = true;
+            double score = 0;
+            for (int tick = 0; tick < trajectory.size(); tick++) {
+                var result = trajectory.result(tick);
+                if (result.collidedX() || result.collidedZ()
+                        || result.onGround() && (!route.landed()
+                        || Math.abs(result.position().y - route.goal().y) > .5
+                        || result.position().distance(route.goal()) > (terminal ? Math.max(.5, radius - PlayerPose.HALF_WIDTH) : radius))) {
+                    valid = false;
+                    break;
+                }
+                // No terrain-top reserve or fixed clearance penalty in a corridor.
+                if (route.pursuit()) {
+                    Vector3d liveTarget = new Vector3d(target);
+                    if (route.pursuitEndpoint())
+                        liveTarget.fma(tick + 1, route.velocity());
+                    // Integrated tracking error makes powered and unpowered
+                    // trajectories compete on actual progress, not a speed gate.
+                    score += result.position().distance(liveTarget);
+                } else score += Math.abs(result.position().y - target.y) / HORIZON;
+            }
+            if (!valid || trajectory.size() == 0) continue;
+            PhysicsState end = checked.finalState();
+            if (route.pursuit()) {
+                // Track the moving follow offset, not a stationary intercept. The
+                // velocity error brakes before passing it and avoids endpoint hunting.
+                // Interior corridor vertices are fixed geometry, not moving
+                // entities: extrapolating a ridge corner can put the scored goal
+                // back inside the ridge. Match entity motion only at the endpoint.
+                Vector3d velocity = route.pursuitEndpoint() ? route.velocity() : new Vector3d();
+                Vector3d movingTarget = new Vector3d(target).fma(LOW_HORIZON, velocity);
+                Vector3d desiredVelocity = new Vector3d(movingTarget).sub(end.position()).div(LOW_HORIZON).add(velocity);
+                Vector3d actualVelocity = end.velocity();
+                score += end.position().distance(movingTarget) * 3
+                        + actualVelocity.distance(desiredVelocity) * LOW_HORIZON;
+            } else {
+                score += end.position().distance(target) * (terminal ? 1 : 3);
+                if (terminal) {
+                    // A terminal waypoint is a stop, not another cruise vertex.
+                    // Position-only six-tick scoring rewards crossing it at rocket
+                    // speed. Include vertical motion: a rising fly-by is not arrival.
+                    Vector3d desiredVelocity = new Vector3d(target).sub(end.position()).div(HORIZON);
+                    score += end.velocity().distance(desiredVelocity) * HORIZON;
+                }
+            }
+            score += BuiltinFlightCost.controls(candidate.yaw(), candidate.pitch(), yaw, pitch, candidate.firework());
+            ranked.add(new Ranked(new Decision(candidate.yaw(), candidate.pitch(), candidate.firework(),
+                    route.landed() ? Phase.LANDING : Phase.CRUISE), trajectory, score));
+        }
+        // Rank cheap trajectories first. Only prove candidates that can actually win;
+        // all six executable states still need actual AND stalled terminal support.
+        ranked.sort(java.util.Comparator.comparingDouble(Ranked::score));
+        // Keep the last successful controls separate from the branching search.
+        // Search exhaustion is not evidence that this live-revalidated continuation
+        // is blocked. Geometry alone never enters this fast path.
+        var witness = HazardRecovery.controlWitness(world);
+        var replayBudget = new HazardRecovery.Budget(2 * LOW_HORIZON * 600);
+        for (Ranked candidate : ranked) {
+            if (witness == null || replayBudget.exhausted()) break;
+            if (!allowed.test(candidate.decision())) continue;
+            boolean valid = true;
+            for (int tick = 0; tick < candidate.trajectory().size(); tick++) {
+                if (!HazardRecovery.revalidate(world,
+                        FlightSafety.nextState(candidate.trajectory().result(tick)), movement,
+                        context.afterTicks(tick + 1, candidate.decision().firework()), witness,
+                        replayBudget).admissible()) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) return candidate.decision();
+        }
+        var budget = new HazardRecovery.Budget(HazardRecovery.DECISION_STEP_BUDGET);
+        for (Ranked candidate : ranked) {
+            if (!allowed.test(candidate.decision())) continue;
+            boolean valid = true;
+            for (int tick = 0; tick < candidate.trajectory().size(); tick++) {
+                var result = candidate.trajectory().result(tick);
+                if (!HazardRecovery.assess(world, FlightSafety.nextState(result), movement,
+                        context.afterTicks(tick + 1, candidate.decision().firework()), budget).admissible()) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid && allowed.test(candidate.decision())) return candidate.decision();
+            if (budget.exhausted()) break;
+        }
+        throw new IllegalStateException(budget.exhausted()
+                ? "No safe low-altitude trajectory: recovery proof budget exhausted (steps=" + budget.steps() + ")"
+                : "No safe low-altitude trajectory: geometry/recovery/control rejection (candidates="
+                        + ranked.size() + ", proofSteps=" + budget.steps() + ")");
     }
 
     /** Explicit emergency entry point; normal cruise decisions are unchanged. */

@@ -19,7 +19,8 @@ public class MovementController {
     private final Object stateLock = new Object();
 
     private ScheduledFuture<?> currentTaskFuture = null;
-    private Movement currentMovement = null;
+    // Written under stateLock; volatile so hasCurrentMovement can read it without that lock.
+    private volatile Movement currentMovement = null;
     private long currentActivationId = 0L;
     private long nextActivationId = 0L;
 
@@ -41,6 +42,7 @@ public class MovementController {
             
             if (currentMovement != null) {
                 try {
+                    MovementSync.INSTANCE.invalidateFlightControls();
                     currentMovement.onStop();
                 } catch (Exception e) {
                     MovementSync.getLogger().warn(LangManager.get("movementsync.movement.error.stop"), e);
@@ -62,6 +64,7 @@ public class MovementController {
         if (!isPaused.compareAndSet(false, true)) return;
         synchronized (stateLock) {
             if (currentMovement != null) {
+                MovementSync.INSTANCE.invalidateFlightControls();
                 try { currentMovement.onPause(); } catch (Exception e) { MovementSync.getLogger().warn(LangManager.get("movementsync.movement.error.pause"), e); }
             }
         }
@@ -85,6 +88,15 @@ public class MovementController {
         synchronized (stateLock) {
             return currentMovement;
         }
+    }
+
+    /**
+     * Whether a movement is installed, without taking stateLock. Lock order is stateLock, then
+     * MovementSync (stopping a movement revokes its flight controls), so the physics tick, which
+     * holds MovementSync, must use this rather than getCurrentMovement.
+     */
+    public boolean hasCurrentMovement() {
+        return currentMovement != null;
     }
 
     public java.util.List<Movement> getMovements() {
@@ -111,15 +123,24 @@ public class MovementController {
     }
 
     public void cancelAll() {
+        cancelAll(true);
+    }
+
+    /** The caller has already installed the replacement flight owner atomically. */
+    public void cancelAllPreservingFlightControls() {
+        cancelAll(false);
+    }
+
+    private void cancelAll(boolean invalidateFlightControls) {
         synchronized (stateLock) {
             movements.clear();
-            stopCurrent();
+            stopCurrent(invalidateFlightControls);
         }
     }
 
     public void finishCurrentMovement() {
         synchronized (stateLock) {
-            stopCurrent();
+            stopCurrent(true);
         }
         tryExecuteNext();
     }
@@ -133,18 +154,19 @@ public class MovementController {
         synchronized (stateLock) {
             if (currentMovement != expectedMovement
                     || currentActivationId != expectedActivationId) return false;
-            stopCurrent();
+            stopCurrent(true);
         }
         tryExecuteNext();
         return true;
     }
 
-    private void stopCurrent() {
+    private void stopCurrent(boolean invalidateFlightControls) {
         if (currentTaskFuture != null) {
             currentTaskFuture.cancel(true);
             currentTaskFuture = null;
         }
         if (currentMovement != null) {
+            if (invalidateFlightControls) MovementSync.INSTANCE.invalidateFlightControls();
             try { currentMovement.onStop(); } catch (Exception e) { MovementSync.getLogger().warn(LangManager.get("movementsync.movement.error.stop"), e); }
             currentMovement = null;
         }

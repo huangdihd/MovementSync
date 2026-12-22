@@ -71,7 +71,192 @@ public class MovementSync implements Plugin {
     }
 
     /** Consumes only the one-shot request; held jump remains held. */
-    public PlayerInput snapshotInput() {
+    private final xin.bbtt.physics.FlightControlAdmission flightControls = new xin.bbtt.physics.FlightControlAdmission();
+    private long physicsTickVersion;
+
+    public synchronized long physicsTickVersion() { return physicsTickVersion; }
+
+    /** Advances the physical clock only after a physics step's result has been committed. */
+    public synchronized void completePhysicsStep() {
+        physicsTickVersion++;
+        flightControls.completePhysicsStep();
+        flightTickCursor = new FlightTickCursor(physicsTickVersion, flightTickContinuity);
+    }
+
+    /** Production boundary: publish the committed physical state with its clock atomically. */
+    public synchronized void completePhysicsStep(FlightTickTrace trace) {
+        physicsTickVersion++;
+        flightControls.completePhysicsStep();
+        recordFlightTick(trace);
+        recentFlightTicks.addLast(new FlightTickSample(physicsTickVersion, flightTickContinuity, lastFlightTick));
+        while (recentFlightTicks.size() > 64) recentFlightTicks.removeFirst();
+        flightTickCursor = new FlightTickCursor(physicsTickVersion, flightTickContinuity);
+    }
+
+    public synchronized void submitFlightControls(xin.bbtt.physics.FlightControlAdmission.Envelope envelope) {
+        flightControls.submit(envelope);
+    }
+
+    /** A synchronous bridge must not replace a prepared worker publication awaiting admission. */
+    public synchronized void submitFallbackFlightControls(xin.bbtt.physics.FlightControlAdmission.Envelope envelope) {
+        flightControls.submitFallback(envelope);
+    }
+
+    public synchronized boolean registerForwardFlightEmergency(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source, float yaw) {
+        return registerForwardFlightEmergency(owner, source, yaw, null);
+    }
+
+    public synchronized boolean registerForwardFlightEmergency(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source, float yaw,
+            xin.bbtt.physics.WaypointFlightTarget route) {
+        return flightControls.registerForwardEmergency(this, owner, source, yaw, route);
+    }
+
+    public synchronized boolean refineForwardFlightEmergency(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source, float yaw,
+            xin.bbtt.physics.WaypointFlightTarget route) {
+        return flightControls.refineForwardEmergency(this, owner, source, yaw, route);
+    }
+
+    public synchronized boolean rebaseForwardFlightEmergency(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source original,
+            xin.bbtt.physics.FlightControlAdmission.Source live,
+            xin.bbtt.physics.WaypointFlightTarget route) {
+        return flightControls.rebaseForwardEmergency(this, owner, original, live, route);
+    }
+
+    public synchronized void invalidateForwardFlightEmergency(Object owner) {
+        flightControls.invalidateForwardEmergency(owner);
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            xin.bbtt.physics.WaypointFlightTarget route, Runnable accepted) {
+        return publishFlightPrefix(owner, source, steps, recovery, route, accepted, false);
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            xin.bbtt.physics.WaypointFlightTarget route, Runnable accepted,
+            boolean requireAirborne) {
+        return publishFlightPrefix(owner, source, steps, recovery, java.util.List.of(), route,
+                accepted, requireAirborne);
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> handoff,
+            xin.bbtt.physics.WaypointFlightTarget route, Runnable accepted,
+            boolean requireAirborne) {
+        return publishFlightPrefix(owner, source, steps, recovery, handoff, route, accepted,
+                requireAirborne, null);
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> handoff,
+            xin.bbtt.physics.WaypointFlightTarget route, Runnable accepted,
+            boolean requireAirborne,
+            xin.bbtt.physics.FireworkSchedule.LifetimeBounds rocketLifetime) {
+        return publishFlightPrefix(owner, source, steps, recovery, handoff, route, accepted,
+                requireAirborne, rocketLifetime, false);
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> handoff,
+            xin.bbtt.physics.WaypointFlightTarget route, Runnable accepted,
+            boolean requireAirborne,
+            xin.bbtt.physics.FireworkSchedule.LifetimeBounds rocketLifetime,
+            boolean preserveFallMargin) {
+        return flightControls.publishPrefix(this, owner, source, steps, recovery, handoff, route,
+                accepted, requireAirborne, rocketLifetime, preserveFallMargin);
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> handoff,
+            xin.bbtt.physics.WaypointFlightTarget executionRoute,
+            xin.bbtt.physics.WaypointFlightTarget authorityRoute, Runnable accepted,
+            boolean requireAirborne,
+            xin.bbtt.physics.FireworkSchedule.LifetimeBounds rocketLifetime,
+            boolean preserveFallMargin) {
+        return publishFlightPrefix(owner, source, steps, recovery, handoff, executionRoute,
+                authorityRoute, accepted, requireAirborne, rocketLifetime, preserveFallMargin,
+                java.util.List.of());
+    }
+
+    public synchronized boolean publishFlightPrefix(Object owner,
+            xin.bbtt.physics.FlightControlAdmission.Source source,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> steps,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> recovery,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> handoff,
+            xin.bbtt.physics.WaypointFlightTarget executionRoute,
+            xin.bbtt.physics.WaypointFlightTarget authorityRoute, Runnable accepted,
+            boolean requireAirborne,
+            xin.bbtt.physics.FireworkSchedule.LifetimeBounds rocketLifetime,
+            boolean preserveFallMargin,
+            java.util.List<xin.bbtt.physics.FlightControlAdmission.Step> rejectionHandOver) {
+        return flightControls.publishPrefix(this, owner, source, steps, recovery, handoff,
+                executionRoute, authorityRoute, accepted, requireAirborne, rocketLifetime,
+                preserveFallMargin, rejectionHandOver);
+    }
+
+    public synchronized void revokeFlightControls(Object owner) { flightControls.revoke(owner); }
+
+    public synchronized void claimFlightControlOwner(Object owner, xin.bbtt.physics.FlightControlAdmission.Mode mode) {
+        flightControls.claim(owner, mode);
+    }
+
+    public synchronized long flightControlEpoch() { return flightControls.epoch(); }
+
+    /** Host-level handoff also retires batches owned by nested/plugin movements. */
+    public synchronized void invalidateFlightControls() { flightControls.clear(); }
+
+    public synchronized xin.bbtt.physics.FlightControlAdmission.Failure getFlightControlFailure() {
+        return flightControls.failure();
+    }
+
+    /** Read-only forecast of the admitted episode's remaining controls. */
+    public synchronized java.util.List<xin.bbtt.physics.ElytraFlightController.Decision> remainingFlightControls() {
+        return flightControls.remainingControls(physicsTickVersion);
+    }
+
+    /** Read-only physical lease state for movement-thread renewal decisions. */
+    public synchronized xin.bbtt.physics.FlightControlAdmission.OwnershipTrace flightControlOwnership() {
+        return flightControls.ownershipTrace(physicsTickVersion);
+    }
+
+    /** Shared physical-input boundary, including embedded/manual physics drivers. */
+    public synchronized PlayerInput snapshotInput() {
+        flightControls.consume(this);
+        return snapshotRawInput();
+    }
+
+    /** Revalidates current controls while preserving only the already-admitted deferred batch. */
+    public synchronized PlayerInput snapshotDeferredDeploymentInput() {
+        long deferredEpoch = flightControls.epoch();
+        flightControls.consume(this);
+        long currentEpoch = flightControls.epoch();
+        if (currentEpoch != deferredEpoch)
+            flightActionEpochs.replaceAll((packet, epoch) -> epoch == deferredEpoch ? currentEpoch : epoch);
+        return snapshotRawInput();
+    }
+
+    private PlayerInput snapshotRawInput() {
         if (inventoryManager.isInventorySwapOpen()) return PlayerInput.NONE;
         PlayerInput keys = input.get();
         return jumpRequested.getAndSet(false) ? keys.withJump(true) : keys;
@@ -90,12 +275,68 @@ public class MovementSync implements Plugin {
                 x, y, z, yaw, pitch, eyeHeight);
     }
 
-    public void queueBeforeMovement(Packet packet) {
-        beforeMovementPackets.add(Objects.requireNonNull(packet, "packet"));
+    private final java.util.Map<Packet, Long> flightActionEpochs = new java.util.IdentityHashMap<>();
+    private boolean acceptingFlightAction;
+
+    /** Admission-only action scope; already-sent rockets remain real server state after handoff. */
+    public synchronized void acceptFlightAction(Runnable action) {
+        acceptingFlightAction = true;
+        try { action.run(); } finally { acceptingFlightAction = false; }
     }
 
-    public Packet pollBeforeMovementPacket() {
-        return beforeMovementPackets.poll();
+    public synchronized void queueBeforeMovement(Packet packet) {
+        Objects.requireNonNull(packet, "packet");
+        if (acceptingFlightAction) flightActionEpochs.put(packet, flightControls.epoch());
+        beforeMovementPackets.add(packet);
+    }
+
+    public synchronized Packet pollBeforeMovementPacket() {
+        Packet packet;
+        while ((packet = beforeMovementPackets.poll()) != null) {
+            Long epoch = flightActionEpochs.get(packet);
+            if (epoch == null || epoch == flightControls.epoch()) return packet;
+            flightActionEpochs.remove(packet);
+            if (packet == pendingFireworkSlotSelection) pendingFireworkSlotSelection = null;
+            if (packet == pendingFireworkRequest) pendingFireworkRequest = null;
+        }
+        return null;
+    }
+
+    public enum BeforeMovementDispatch { SENT, DISCARDED, RETRY }
+
+    /** Sends a polled action, confirming firework cooldown only after session.send accepts it. */
+    public synchronized BeforeMovementDispatch sendBeforeMovementPacket(Packet queuedPacket, Packet outboundPacket) {
+        Objects.requireNonNull(queuedPacket, "queuedPacket");
+        Objects.requireNonNull(outboundPacket, "outboundPacket");
+        Long epoch = flightActionEpochs.get(queuedPacket);
+        if (epoch != null && epoch != flightControls.epoch()) {
+            flightActionEpochs.remove(queuedPacket);
+            if (queuedPacket == pendingFireworkSlotSelection) pendingFireworkSlotSelection = null;
+            if (queuedPacket == pendingFireworkRequest) pendingFireworkRequest = null;
+            return BeforeMovementDispatch.DISCARDED;
+        }
+        var session = Bot.INSTANCE == null ? null : Bot.INSTANCE.getSession();
+        if (session == null || !session.isConnected()) return BeforeMovementDispatch.RETRY;
+        try {
+            session.send(outboundPacket);
+        } catch (RuntimeException error) {
+            return BeforeMovementDispatch.RETRY;
+        }
+        flightActionEpochs.remove(queuedPacket);
+        if (queuedPacket == pendingFireworkSlotSelection) pendingFireworkSlotSelection = null;
+        if (queuedPacket == pendingFireworkRequest) {
+            lastFireworkRequestTick = physicsTickVersion;
+            pendingFireworkRequest = null;
+        }
+        if (outboundPacket instanceof org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundSetCarriedItemPacket carried)
+            inventoryManager.setHeldSlot(carried.getSlot());
+        return BeforeMovementDispatch.SENT;
+    }
+
+    public synchronized boolean hasQueuedGlideDeployment() {
+        return beforeMovementPackets.stream().anyMatch(packet ->
+                packet instanceof ServerboundPlayerCommandPacket command
+                && command.getState() == PlayerState.START_ELYTRA_FLYING);
     }
 
     public AtomicReference<Float> pitch = new AtomicReference<>(0f);
@@ -108,7 +349,69 @@ public class MovementSync implements Plugin {
     public static final double verticalDrag = 0.9800000190734863D;
     public AtomicBoolean onGround = new AtomicBoolean(true);
     public final AtomicReference<Double> fallDistance = new AtomicReference<>(0.0);
+    public record FlightTickTrace(Vector3d position, Vector3d velocity, boolean onGround,
+            boolean collidedX, boolean collidedZ, boolean gliding, boolean attached,
+            float yaw, float pitch, PlayerInput input, double fallDistance) {
+        public FlightTickTrace {
+            position = new Vector3d(position);
+            velocity = new Vector3d(velocity);
+        }
+        @Override public Vector3d position() { return new Vector3d(position); }
+        @Override public Vector3d velocity() { return new Vector3d(velocity); }
+    }
+    public record FlightTickSample(long tick, long continuity, FlightTickTrace trace) {}
+    public record FlightTickCursor(long tick, long continuity) {}
+    private volatile FlightTickCursor flightTickCursor = new FlightTickCursor(0, 0);
+    /** Initialization may hold navigation/queue locks: never acquire the physics monitor here. */
+    public FlightTickCursor flightTickCursor() { return flightTickCursor; }
+    private volatile FlightTickTrace lastFlightTick;
+    private final java.util.ArrayDeque<FlightTickSample> recentFlightTicks = new java.util.ArrayDeque<>();
+    private long flightTickContinuity;
+    public FlightTickTrace getLastFlightTick() { return lastFlightTick; }
+    public synchronized long flightTickContinuity() { return flightTickContinuity; }
+    public synchronized java.util.List<FlightTickSample> flightTicksAfter(long tick, long continuity) {
+        return recentFlightTicks.stream()
+                .filter(sample -> sample.continuity() == continuity && sample.tick() > tick).toList();
+    }
+    public synchronized void invalidateFlightTickContinuity() {
+        flightTickContinuity++;
+        recentFlightTicks.clear();
+        flightTickCursor = new FlightTickCursor(physicsTickVersion, flightTickContinuity);
+    }
+    public synchronized void recordFlightTick(FlightTickTrace trace) {
+        lastFlightTick = trace;
+        if (physicsTraceEnabled) {
+            lastPhysicsTickTrace = xin.bbtt.flight.PhysicsTickTrace.copy(++physicsTraceSequence,
+                    physicsTickVersion, getNavigationGeneration(),
+                flightControls.ownershipTrace(physicsTickVersion), trace);
+        }
+    }
+
+    private final xin.bbtt.flight.ScopeRouter flightScopeRouter = new xin.bbtt.flight.ScopeRouter();
+    private boolean physicsTraceEnabled;
+    private long physicsTraceSequence;
+    private volatile xin.bbtt.flight.PhysicsTickTrace lastPhysicsTickTrace;
+
+    /** P0 dispatch seam; all routes still execute the legacy controller. */
+    public xin.bbtt.flight.ScopeRouter getFlightScopeRouter() { return flightScopeRouter; }
+
+    /** Opt-in, latest-only diagnostics. Does not advance or repair the legacy input clock. */
+    public synchronized void setPhysicsTraceEnabled(boolean enabled) {
+        physicsTraceEnabled = enabled;
+        if (!enabled) lastPhysicsTickTrace = null;
+    }
+
+    public xin.bbtt.flight.PhysicsTickTrace getLastPhysicsTickTrace() { return lastPhysicsTickTrace; }
+
+    private final xin.bbtt.flight.ShadowFlightDiagnostics shadowFlightDiagnostics =
+            new xin.bbtt.flight.ShadowFlightDiagnostics();
+    public xin.bbtt.flight.ShadowFlightDiagnostics getShadowFlightDiagnostics() { return shadowFlightDiagnostics; }
+
     private final AtomicBoolean gliding = new AtomicBoolean();
+    private boolean awaitingNewFlight;
+    private volatile boolean dead;
+
+    public boolean isDead() { return dead; }
     private ScheduledExecutorService physicalSimulationService;
     public ScheduledExecutorService movementService;
 
@@ -131,6 +434,7 @@ public class MovementSync implements Plugin {
 
     public void setRecoveryDimension(String dimension) {
         landingMemory.dimension(dimension);
+        if (!java.util.Objects.equals(recoveryDimension, dimension)) invalidateFlightTickContinuity();
         recoveryDimension = dimension;
     }
 
@@ -152,9 +456,10 @@ public class MovementSync implements Plugin {
             gotoRecovery.suspend();
             landingMemory.clear();
             inventoryManager.resetSession();
+            clearQueuedSessionActions();
             reconnectAirRecovery.reset();
             if (gotoRecovery.isPending()) getLogger().info("Static goto suspended for reconnect");
-            navigationGeneration.incrementAndGet();
+            advanceNavigationGeneration();
             movementController.cancelAll();
             activeGoal = null;
             followTargetId = -1;
@@ -165,7 +470,15 @@ public class MovementSync implements Plugin {
     /** Called after the authoritative first position has been applied. */
     public void onRecoveryTeleport() {
         if (gotoRecovery.onTeleport()) reconnectAirRecovery.positioned();
-        else if (!gotoRecovery.isPending()) cancelNavigation();
+        else if (!gotoRecovery.isPending()) {
+            // A correction applies authoritative position/velocity, not a user stop.
+            // Follow replans from that state; retain its owner and generation rather
+            // than replacing it with an independent landing that forgets the entity.
+            synchronized (navigationLock) {
+                if (followTargetId != -1) return;
+                cancelNavigation(false, "authoritative position correction");
+            }
+        }
     }
 
     @Getter
@@ -299,11 +612,59 @@ public class MovementSync implements Plugin {
         this.gliding.set(gliding);
     }
 
+    /** Metadata from the previous life must not restart flight after death/respawn. */
+    public synchronized byte applySharedFlags(byte flags) {
+        if (awaitingNewFlight || dead) flags = (byte) (flags & ~0x80);
+        boolean flying = (flags & 0x80) != 0;
+        if (flying && !isGliding()) getLogger().info("Server metadata: adopting authoritative gliding state");
+        setGliding(flying);
+        return flags;
+    }
+
+    /** A new connection can legitimately reconnect in mid-flight. */
+    public synchronized void resetFlightMetadataSession() {
+        dead = false;
+        awaitingNewFlight = false;
+        naturalDescentGeneration = Long.MIN_VALUE;
+        invalidateFlightTickContinuity();
+        clearFlightState();
+    }
+
+    public void onPlayerDeath() {
+        resetRespawnFlightState(true);
+        landingMemory.clear();
+        cancelNavigation(false);
+    }
+
+    public void onPlayerRespawn() {
+        resetRespawnFlightState(false);
+    }
+
+    private synchronized void clearQueuedSessionActions() {
+        beforeMovementPackets.clear();
+        flightActionEpochs.clear();
+        pendingFireworkSlotSelection = null;
+        pendingFireworkRequest = null;
+    }
+
+    private synchronized void resetRespawnFlightState(boolean dead) {
+        this.dead = dead;
+        awaitingNewFlight = true;
+        invalidateFlightTickContinuity();
+        clearFlightState();
+        clearInput();
+        clearQueuedSessionActions();
+        velocity.set(new Vector3d());
+        fallDistance.set(0.0);
+        vehicleId = -1;
+    }
+
     /** Returns whether a start request was sent, not whether the server accepted it. */
     public synchronized boolean startGliding() {
-        if (isGliding() || onGround.get() || isRiding() || entityId < 0) return false;
+        if (dead || isGliding() || onGround.get() || isRiding() || entityId < 0) return false;
         if (!inventoryManager.canStartFlight(0)) return false;
         if (Bot.INSTANCE == null || Bot.INSTANCE.getSession() == null || !Bot.INSTANCE.getSession().isConnected()) return false;
+        awaitingNewFlight = false;
         jump();
         setGliding(true);
         queueBeforeMovement(new ServerboundPlayerCommandPacket(
@@ -319,17 +680,28 @@ public class MovementSync implements Plugin {
     }
 
     /** Selects a hotbar rocket; acceleration waits for server-confirmed entity attachment. */
+    private long lastFireworkRequestTick = Long.MIN_VALUE;
+    private Packet pendingFireworkSlotSelection;
+    private ServerboundUseItemPacket pendingFireworkRequest;
+
+    /** Shared request latch survives navigation handoffs; requests are not attachments. */
+    public synchronized boolean fireworkRequestReady() {
+        return pendingFireworkRequest == null
+                && (lastFireworkRequestTick == Long.MIN_VALUE || physicsTickVersion - lastFireworkRequestTick >= 40);
+    }
+
     public synchronized boolean useFirework() {
-        if (!isGliding()) return false;
+        if (!isGliding() || !fireworkRequestReady()) return false;
         int rocketSlot = hotbarFireworks().firstSlot();
         if (rocketSlot < 0) return false;
         if (Bot.INSTANCE == null || Bot.INSTANCE.getSession() == null || !Bot.INSTANCE.getSession().isConnected()) return false;
         if (inventoryManager.getHeldSlot() != rocketSlot) {
-            queueBeforeMovement(new org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundSetCarriedItemPacket(rocketSlot));
-            inventoryManager.setHeldSlot(rocketSlot);
+            pendingFireworkSlotSelection = new org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundSetCarriedItemPacket(rocketSlot);
+            queueBeforeMovement(pendingFireworkSlotSelection);
         }
-        queueBeforeMovement(new ServerboundUseItemPacket(
-                Hand.MAIN_HAND, Bot.INSTANCE.getAndIncreaseSequence(), yaw.get(), pitch.get()));
+        pendingFireworkRequest = new ServerboundUseItemPacket(
+                Hand.MAIN_HAND, Bot.INSTANCE.getAndIncreaseSequence(), yaw.get(), pitch.get());
+        queueBeforeMovement(pendingFireworkRequest);
         return true;
     }
 
@@ -363,7 +735,23 @@ public class MovementSync implements Plugin {
         return item != null && name.equals(item.getName());
     }
 
+    private final ThreadLocal<Boolean> physicsTickAttached = new ThreadLocal<>();
+
+    /** Freeze asynchronous entity metadata for one complete outbound physics/input batch. */
+    public synchronized void beginPhysicsTickState() {
+        physicsTickAttached.set(hasLiveAttachedFirework());
+    }
+
+    public synchronized void endPhysicsTickState() {
+        physicsTickAttached.remove();
+    }
+
     public boolean hasAttachedFirework() {
+        Boolean attached = physicsTickAttached.get();
+        return attached != null ? attached : hasLiveAttachedFirework();
+    }
+
+    private boolean hasLiveAttachedFirework() {
         if (!isGliding() || entityId < 0) return false;
         for (xin.bbtt.Entity.Entity entity : world.getEntities().values()) {
             if (entity.getType() != org.geysermc.mcprotocollib.protocol.data.game.entity.type.EntityType.FIREWORK_ROCKET) continue;
@@ -394,10 +782,14 @@ public class MovementSync implements Plugin {
     }
 
     public static float nearestEquivalentYaw(float current, float direction) {
-        float difference = (direction - current) % 360.0f;
-        if (difference >= 180.0f) difference -= 360.0f;
-        if (difference < -180.0f) difference += 360.0f;
-        return current + difference;
+        double difference = ((double) direction - current) % 360.0;
+        if (difference >= 180.0) difference -= 360.0;
+        if (difference < -180.0) difference += 360.0;
+        float result = (float) (current + difference);
+        // Rounding a large accumulated yaw can move an exact half-turn just beyond 180°.
+        if ((double) result - current > 180.0) return Math.nextDown(result);
+        if ((double) result - current < -180.0) return Math.nextUp(result);
+        return result;
     }
 
     public void directLookAt(Vector3d target) {
@@ -441,7 +833,26 @@ public class MovementSync implements Plugin {
     }
 
     public void applyPersistentGazeIfIdle() {
-        applyPersistentGaze(movementController.getCurrentMovement() != null);
+        applyPersistentGaze(movementController.hasCurrentMovement());
+    }
+
+    private final java.util.Queue<xin.bbtt.movement.Movement> movementsAfterTick =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    /**
+     * Adds a movement now, or, from inside the physics tick (which holds this monitor), once the
+     * tick has released it: adding takes the movement controller's lock, which is ordered before
+     * this monitor.
+     */
+    public void addMovementOutsideTick(xin.bbtt.movement.Movement movement) {
+        if (Thread.holdsLock(this)) movementsAfterTick.add(movement);
+        else movementController.addMovement(movement);
+    }
+
+    /** Called by the physics tick after it has released this monitor. */
+    public void startMovementsAfterTick() {
+        xin.bbtt.movement.Movement movement;
+        while ((movement = movementsAfterTick.poll()) != null) movementController.addMovement(movement);
     }
 
     void applyPersistentGaze(boolean orientationBusy) {
@@ -519,7 +930,7 @@ public class MovementSync implements Plugin {
             double followKeepDistance,
             boolean allowDigging) {
         synchronized (navigationLock) {
-            long generation = navigationGeneration.incrementAndGet();
+            long generation = advanceNavigationGeneration();
             movementController.cancelAll();
             activeGoal = goal == null ? null : new org.joml.Vector3i(goal);
             followTargetId = requestedFollowTargetId;
@@ -582,18 +993,55 @@ public class MovementSync implements Plugin {
     public long beginNavigationRequest() {
         synchronized (navigationLock) {
             clearRecoverableGoto("replaced by navigation");
-            long generation = navigationGeneration.incrementAndGet();
+            long generation = advanceNavigationGeneration();
             movementController.cancelAll();
             return generation;
         }
     }
 
-    /** Clears a failed request's goal without disturbing newer navigation or other state. */
+    /** Releases an unpublished request, retaining reconnect intent for a later recovery attempt. */
     public void abandonNavigationRequest(long generation) {
         synchronized (navigationLock) {
             if (!isNavigationRequestCurrent(generation)) return;
             activeGoal = null;
         }
+    }
+
+    private volatile long naturalDescentGeneration = Long.MIN_VALUE;
+
+    /** A terminal failed request relinquishes even the ownerless hazard fallback. */
+    public synchronized boolean requiresNaturalDescent() {
+        return naturalDescentGeneration == navigationGeneration.get();
+    }
+
+    /** Failure is terminal, but never an arrival; stale owners cannot clear newer intent. */
+    public void abandonNavigationRequest(long generation, String reason) {
+        synchronized (navigationLock) {
+            if (!isNavigationRequestCurrent(generation)) return;
+            activeGoal = null;
+            clearRecoverableGoto("failed: " + reason);
+            advanceNavigationGenerationForFailure();
+            movementController.cancelAll();
+            safetyLanding = null;
+            clearInput();
+            clearAbandonedFlightActions(false);
+            followTargetId = -1;
+        }
+    }
+
+    /** Discard abandoned flight actions without dropping inventory transaction packets.
+     * Only an explicit user cancellation may retain an accepted glide's pending
+     * start for the independent safety-landing owner.
+     */
+    private synchronized void clearAbandonedFlightActions(boolean preserveAcceptedGlideStart) {
+        beforeMovementPackets.removeIf(packet -> packet == pendingFireworkSlotSelection
+                || packet instanceof ServerboundUseItemPacket
+                || (!preserveAcceptedGlideStart || !isGliding())
+                && packet instanceof ServerboundPlayerCommandPacket command
+                && command.getState() == PlayerState.START_ELYTRA_FLYING);
+        flightActionEpochs.clear();
+        pendingFireworkSlotSelection = null;
+        pendingFireworkRequest = null;
     }
 
     private xin.bbtt.movements.ElytraFlyMovement safetyLanding;
@@ -611,25 +1059,75 @@ public class MovementSync implements Plugin {
     }
 
     private void cancelNavigation(boolean land) {
+        cancelNavigation(land, land ? "explicit stop or navigation replacement" : "death or lifecycle reset");
+    }
+
+    private void cancelNavigation(boolean land, String reason) {
+        long safetyGeneration;
+        xin.bbtt.movements.ElytraFlyMovement landing = null;
         synchronized (navigationLock) {
-            if (land && isGliding() && safetyLanding != null && !safetyLanding.isFinished()) {
+            if (land && !dead && safetyLanding != null && !safetyLanding.isFinished()) {
                 getLogger().info("正在安全落地,落地后停止");
                 return;
             }
-            clearRecoverableGoto("cancelled or died");
-            navigationGeneration.incrementAndGet();
-            movementController.cancelAll();
+            clearRecoverableGoto(reason);
+            if (land && !dead && !isRiding() && isGliding())
+                landing = new xin.bbtt.movements.ElytraFlyMovement(position.get()).forIndependentLanding();
+            safetyGeneration = landing == null
+                    ? advanceNavigationGeneration()
+                    : advanceNavigationGenerationForLanding(landing);
             activeGoal = null;
             followTargetId = -1;
-            safetyLanding = null;
-            if (land && isGliding()) {
-                safetyLanding = new xin.bbtt.movements.ElytraFlyMovement(position.get()).forIndependentLanding();
-                getLogger().info("Navigation cancelled: safe landing takeover; 正在安全落地,落地后停止");
-                movementController.addMovement(safetyLanding);
+            safetyLanding = landing;
+            clearInput();
+            clearAbandonedFlightActions(land);
+            if (landing == null) movementController.cancelAll();
+            else movementController.cancelAllPreservingFlightControls();
+        }
+        if (land) startSafetyExit(safetyGeneration, landing);
+    }
+
+    /** Terrain checks run outside the navigation lock; publication rechecks ownership. */
+    private void startSafetyExit(long generation, xin.bbtt.movements.ElytraFlyMovement landing) {
+        if (dead || isRiding()) return;
+        boolean hazard = landing == null && !isGliding()
+                && xin.bbtt.movements.HazardExitMovement.needed(this);
+        synchronized (navigationLock) {
+            if (!isNavigationRequestCurrent(generation) || dead || isRiding()) return;
+            if (landing != null && safetyLanding == landing) {
+                movementController.addMovement(landing);
+            } else if (hazard && !isGliding()) {
+                movementController.addMovement(new xin.bbtt.movements.HazardExitMovement(generation));
             }
         }
     }
 
+    /** Serialize invalidation with physical snapshots/admission, without taking navigationLock
+     * from inside the physics monitor. Callers already own navigationLock. */
+    private synchronized long advanceNavigationGeneration() {
+        flightControls.clear();
+        return navigationGeneration.incrementAndGet();
+    }
+
+    private synchronized long advanceNavigationGenerationForLanding(
+            xin.bbtt.movements.ElytraFlyMovement landing) {
+        flightControls.clear();
+        flightControls.retireFallback(this);
+        long generation = navigationGeneration.incrementAndGet();
+        flightControls.claim(landing, xin.bbtt.physics.FlightControlAdmission.Mode.DIRECT);
+        return generation;
+    }
+
+    private synchronized long advanceNavigationGenerationForFailure() {
+        flightControls.clear();
+        flightControls.retireFallback(this);
+        long generation = navigationGeneration.incrementAndGet();
+        naturalDescentGeneration = generation;
+        return generation;
+    }
+
+    // Lock-free by design: physical admission reads this while holding MovementSync.
+    // Never acquire navigationLock here (navigation cancellation takes the opposite order).
     public long getNavigationGeneration() {
         return navigationGeneration.get();
     }

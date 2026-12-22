@@ -18,6 +18,7 @@ public class DigBlockMovement extends Movement implements NavigationBoundMovemen
     private long breakTime = -1;
     private long startTime = -1;
     private boolean started = false;
+    private long aimedTick = -1;
     private Direction side;
     private Long navigationGeneration;
 
@@ -72,6 +73,8 @@ public class DigBlockMovement extends Movement implements NavigationBoundMovemen
         // directLookAt also sets pitch, so digging a block overhead or
         // underfoot aims at it instead of staring straight ahead.
         MovementSync.INSTANCE.directLookAt(new Vector3d(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+        MovementSync.PlacementFrame frame = MovementSync.INSTANCE.getPlacementFrame();
+        aimedTick = frame == null ? 0 : frame.tick();
     }
 
     @Override
@@ -81,9 +84,11 @@ public class DigBlockMovement extends Movement implements NavigationBoundMovemen
             return;
         }
         if (!started) {
+            MovementSync.PlacementFrame frame = MovementSync.INSTANCE.getPlacementFrame();
+            if (frame == null || frame.tick() <= aimedTick) return;
             MovementSync.getLogger().info(xin.bbtt.mcbot.LangManager.get("movementsync.movement.digging.start", pos.getX(), pos.getY(), pos.getZ(), breakTime));
             if (!runAuthorized(() -> {
-                Bot.INSTANCE.getSession().send(new ServerboundPlayerActionPacket(
+                MovementSync.INSTANCE.queueBeforeMovement(new ServerboundPlayerActionPacket(
                     PlayerAction.START_DIGGING, pos, side, Bot.INSTANCE.getAndIncreaseSequence()));
                 startTime = System.currentTimeMillis();
                 started = true;
@@ -91,7 +96,7 @@ public class DigBlockMovement extends Movement implements NavigationBoundMovemen
                 setFinished(true);
                 return;
             }
-            
+
             if (breakTime == 0) {
                 finishDigging();
             }
@@ -105,7 +110,7 @@ public class DigBlockMovement extends Movement implements NavigationBoundMovemen
 
     private void finishDigging() {
         if (!runAuthorized(() -> {
-            Bot.INSTANCE.getSession().send(new ServerboundPlayerActionPacket(
+            MovementSync.INSTANCE.queueBeforeMovement(new ServerboundPlayerActionPacket(
                 PlayerAction.FINISH_DIGGING, pos, side, Bot.INSTANCE.getAndIncreaseSequence()));
             setFinished(true);
         })) {
@@ -123,7 +128,8 @@ public class DigBlockMovement extends Movement implements NavigationBoundMovemen
     @Override
     public void onStop() {
         if (started && !isFinished()) {
-            Bot.INSTANCE.getSession().send(new ServerboundPlayerActionPacket(PlayerAction.CANCEL_DIGGING, pos, side, Bot.INSTANCE.getAndIncreaseSequence()));
+            MovementSync.INSTANCE.queueBeforeMovement(new ServerboundPlayerActionPacket(
+                    PlayerAction.CANCEL_DIGGING, pos, side, Bot.INSTANCE.getAndIncreaseSequence()));
         }
     }
 
