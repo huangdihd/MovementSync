@@ -28,25 +28,10 @@ public final class DangerousEntryGate {
         boolean[] exposed = {false};
         world.readTerrain(() -> {
             double radius = PlayerPose.HALF_WIDTH;
+            int topY = (int) Math.floor(feet.y);
             for (int x = (int) Math.floor(feet.x - radius); x <= Math.floor(feet.x + radius); x++) {
                 for (int z = (int) Math.floor(feet.z - radius); z <= Math.floor(feet.z + radius); z++) {
-                    if (!world.chunkLoaded(x >> 4, z >> 4)) {
-                        exposed[0] = true;
-                        return false;
-                    }
-                    boolean supported = false;
-                    for (int y = (int) Math.floor(feet.y); y >= World.getMinWorldY(); y--) {
-                        Vector3d cell = new Vector3d(x + .5, y, z + .5);
-                        if (!FlightHazards.safeLanding(world, new Vector3d(cell).add(0, 1, 0))) {
-                            exposed[0] = true;
-                            return false;
-                        }
-                        if (world.isSolid(cell)) {
-                            supported = true;
-                            break;
-                        }
-                    }
-                    if (!supported) {
+                    if (columnExposedLocked(world, x, z, topY)) {
                         exposed[0] = true;
                         return false;
                     }
@@ -55,6 +40,16 @@ public final class DangerousEntryGate {
             return true;
         });
         return exposed[0];
+    }
+
+    static boolean columnExposedLocked(World world, int x, int z, int topY) {
+        if (!world.chunkLoaded(x >> 4, z >> 4)) return true;
+        for (int y = topY; y >= World.getMinWorldY(); y--) {
+            Vector3d cell = new Vector3d(x + .5, y, z + .5);
+            if (!FlightHazards.safeLanding(world, new Vector3d(cell).add(0, 1, 0))) return true;
+            if (world.isSolid(cell)) return false;
+        }
+        return true;
     }
 
     /** Context must describe resources remaining at the chosen prefix's end.

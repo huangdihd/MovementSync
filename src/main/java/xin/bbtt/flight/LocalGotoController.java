@@ -686,7 +686,8 @@ public final class LocalGotoController implements AutoCloseable {
                         tracking == null && !arrivalApproach && !attachedEscape, attachedCorridor,
                         strictReturnFallMargin || arrivalApproach || attachedPursuitFallMargin,
                         validateRequest);
-                if (episode.prefix().isEmpty()) continue;
+                if (episode.prefix().isEmpty()) break;
+                prefixTicks = episode.prefix().size();
                 if (longestReplay == null) longestReplay = episode;
                 var proof = attachmentExpiryProof(world, movement, source.state(), episode.prefix(),
                         episode.reserve(), episode.bridge(), goal,
@@ -1699,15 +1700,30 @@ public final class LocalGotoController implements AutoCloseable {
             PhysicsState initial, List<FlightControlAdmission.Step> prefix,
             boolean preserveFallMargin, WaypointFlightTarget corridor) {
         int safeTicks = prefix.size();
-        for (int transitionTick = 0; transitionTick <= prefix.size(); transitionTick++) {
-            PhysicsState state = initial;
-            for (int tick = 0; tick < safeTicks; tick++) {
+        var poweredStates = new PhysicsState[safeTicks + 1];
+        poweredStates[0] = initial;
+        for (int tick = 0; tick < safeTicks; tick++) {
+            var control = prefix.get(tick).control();
+            var result = new GlidingPhysics(control.yaw(), control.pitch(), true,
+                    PlayerInput.NONE, movement).step(world, poweredStates[tick],
+                            PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+            if (!safeAirborneTransition(world, movement, poweredStates[tick], control, true, result,
+                    preserveFallMargin, corridor)) {
+                safeTicks = tick;
+                break;
+            }
+            poweredStates[tick + 1] = new PhysicsState(result.position(), result.velocity(), false,
+                    result.fallDistance(), PlayerPose.GLIDING);
+        }
+        if (safeTicks == 0) return 0;
+        for (int transitionTick = 0; transitionTick < safeTicks; transitionTick++) {
+            PhysicsState state = poweredStates[transitionTick];
+            for (int tick = transitionTick; tick < safeTicks; tick++) {
                 var control = prefix.get(tick).control();
-                boolean powered = tick < transitionTick;
-                var result = new GlidingPhysics(control.yaw(), control.pitch(), powered,
+                var result = new GlidingPhysics(control.yaw(), control.pitch(), false,
                         PlayerInput.NONE, movement).step(world, state,
                                 PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
-                if (!safeAirborneTransition(world, movement, state, control, powered, result,
+                if (!safeAirborneTransition(world, movement, state, control, false, result,
                         preserveFallMargin, corridor)) {
                     safeTicks = tick;
                     break;
@@ -1754,23 +1770,43 @@ public final class LocalGotoController implements AutoCloseable {
         prefix.forEach(step -> controls.add(step.control()));
         reserve.forEach(step -> controls.add(step.control()));
         bridge.forEach(step -> controls.add(step.control()));
-        var paths = new ArrayList<List<Vector3d>>(controls.size() + 1);
-        var branches = new ArrayList<ExecutionBranch>(controls.size() + 1);
-        for (int transitionTick = 0; transitionTick <= controls.size(); transitionTick++) {
+        int totalTicks = controls.size();
+        var poweredStates = new ArrayList<PhysicsState>(totalTicks + 1);
+        var poweredPath = new ArrayList<Vector3d>(totalTicks + 1);
+        PhysicsState poweredState = initial;
+        poweredStates.add(poweredState);
+        poweredPath.add(poweredState.position());
+        for (int tick = 0; tick < totalTicks; tick++) {
             validateRequest.run();
-            PhysicsState state = initial;
-            var states = new ArrayList<PhysicsState>(controls.size() + 1);
-            var path = new ArrayList<Vector3d>(controls.size() + 1);
-            states.add(state);
-            path.add(state.position());
-            for (int tick = 0; tick < controls.size(); tick++) {
+            var control = controls.get(tick);
+            var result = new GlidingPhysics(control.yaw(), control.pitch(), true,
+                    PlayerInput.NONE, movement).step(world, poweredState,
+                            PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
+            if (!safeAirborneTransition(world, movement, poweredState, control, true, result,
+                    preserveFallMargin, corridor)) return null;
+            poweredState = new PhysicsState(result.position(), result.velocity(), false,
+                    result.fallDistance(), PlayerPose.GLIDING);
+            poweredStates.add(poweredState);
+            poweredPath.add(poweredState.position());
+        }
+        var paths = new ArrayList<List<Vector3d>>(totalTicks + 1);
+        var branches = new ArrayList<ExecutionBranch>(totalTicks + 1);
+        for (int transitionTick = 0; transitionTick < totalTicks; transitionTick++) {
+            validateRequest.run();
+            var states = new ArrayList<PhysicsState>(totalTicks + 1);
+            var path = new ArrayList<Vector3d>(totalTicks + 1);
+            for (int tick = 0; tick <= transitionTick; tick++) {
+                states.add(poweredStates.get(tick));
+                path.add(poweredPath.get(tick));
+            }
+            PhysicsState state = poweredStates.get(transitionTick);
+            for (int tick = transitionTick; tick < totalTicks; tick++) {
                 validateRequest.run();
                 var control = controls.get(tick);
-                boolean powered = tick < transitionTick;
-                var result = new GlidingPhysics(control.yaw(), control.pitch(), powered,
+                var result = new GlidingPhysics(control.yaw(), control.pitch(), false,
                         PlayerInput.NONE, movement).step(world, state,
                                 PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height());
-                if (!safeAirborneTransition(world, movement, state, control, powered, result,
+                if (!safeAirborneTransition(world, movement, state, control, false, result,
                         preserveFallMargin, corridor)) return null;
                 state = new PhysicsState(result.position(), result.velocity(), false,
                         result.fallDistance(), PlayerPose.GLIDING);
@@ -1780,6 +1816,8 @@ public final class LocalGotoController implements AutoCloseable {
             paths.add(List.copyOf(path));
             branches.add(new ExecutionBranch(states));
         }
+        paths.add(List.copyOf(poweredPath));
+        branches.add(new ExecutionBranch(poweredStates));
         return new AttachmentExpiryProof(WaypointFlightTarget.executionWitness(paths, goal, false), branches);
     }
 
@@ -1980,16 +2018,20 @@ public final class LocalGotoController implements AutoCloseable {
             PhysicsState state, ElytraFlightController.Decision control, boolean powered,
             PhysicsResult result, boolean preserveFallMargin, WaypointFlightTarget corridor) {
         Vector3d position = result.position();
-        var travel = powered ? new GlidingPhysics(control.yaw(), control.pitch(), false,
-                PlayerInput.NONE, movement).step(world, state,
-                        PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height()) : result;
-        return position.isFinite() && result.velocity().isFinite() && Double.isFinite(result.fallDistance())
-                && position.y >= World.getMinWorldY()
-                && position.y + PlayerPose.GLIDING.height() <= World.getMaxWorldY()
-                && !result.onGround() && !result.collidedX() && !result.collidedZ()
-                && (!preserveFallMargin || result.fallDistance() < movement.safeFallDistance())
-                && (state.velocity().y <= .003 || travel.velocity().y != 0)
-                && LocalAirRoute.visible(world, state.position(), position, PlayerPose.GLIDING)
+        if (!position.isFinite() || !result.velocity().isFinite() || !Double.isFinite(result.fallDistance())
+                || position.y < World.getMinWorldY()
+                || position.y + PlayerPose.GLIDING.height() > World.getMaxWorldY()
+                || result.onGround() || result.collidedX() || result.collidedZ()
+                || preserveFallMargin && !(result.fallDistance() < movement.safeFallDistance())) {
+            return false;
+        }
+        if (state.velocity().y > .003) {
+            var travel = powered ? new GlidingPhysics(control.yaw(), control.pitch(), false,
+                    PlayerInput.NONE, movement).step(world, state,
+                            PlayerPose.HALF_WIDTH, PlayerPose.GLIDING.height()) : result;
+            if (travel.velocity().y == 0) return false;
+        }
+        return LocalAirRoute.visible(world, state.position(), position, PlayerPose.GLIDING)
                 && (corridor == null || corridor.contains(state.position(), position))
                 && hazardFree(world, state, result);
     }
@@ -1999,19 +2041,48 @@ public final class LocalGotoController implements AutoCloseable {
     }
 
     private record ExposureSweep(PhysicsState before, PhysicsState after) {}
+    private record ColumnKey(int x, int z, int topY) {}
+    private record FootprintKey(int minX, int maxX, int minZ, int maxZ, int topY) {}
 
     /** Lifetime branches share long identical paths. Reuse only this proof's terrain
      * observations; no result survives the worker invocation or skips an entry gate. */
     private static final class DangerousEntryScan {
         private final World world;
-        private final java.util.Map<Vector3d, Boolean> exposedPositions = new java.util.HashMap<>();
+        private final java.util.Map<FootprintKey, Boolean> exposedFootprints = new java.util.HashMap<>();
+        private final java.util.Map<ColumnKey, Boolean> exposedColumns = new java.util.HashMap<>();
         private final java.util.Map<ExposureSweep, Boolean> exposedSweeps = new java.util.HashMap<>();
 
         private DangerousEntryScan(World world) { this.world = world; }
 
         private boolean exposed(PhysicsState state) {
-            return exposedPositions.computeIfAbsent(state.position(),
-                    position -> DangerousEntryGate.exposed(world, state));
+            Vector3d feet = state.position();
+            if (!feet.isFinite() || feet.y < World.getMinWorldY()
+                    || feet.y > World.getMaxWorldY()) return true;
+            double radius = PlayerPose.HALF_WIDTH;
+            int minX = (int) Math.floor(feet.x - radius);
+            int maxX = (int) Math.floor(feet.x + radius);
+            int minZ = (int) Math.floor(feet.z - radius);
+            int maxZ = (int) Math.floor(feet.z + radius);
+            int topY = (int) Math.floor(feet.y);
+            var key = new FootprintKey(minX, maxX, minZ, maxZ, topY);
+            Boolean cached = exposedFootprints.get(key);
+            if (cached != null) return cached;
+            boolean[] result = {false};
+            world.readTerrain(() -> {
+                for (int x = minX; x <= maxX; x++) {
+                    for (int z = minZ; z <= maxZ; z++) {
+                        if (exposedColumns.computeIfAbsent(new ColumnKey(x, z, topY),
+                                col -> DangerousEntryGate.columnExposedLocked(
+                                        world, col.x(), col.z(), col.topY()))) {
+                            result[0] = true;
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            });
+            exposedFootprints.put(key, result[0]);
+            return result[0];
         }
 
         private DangerousEntry firstEntry(List<PhysicsState> states) {
@@ -2197,7 +2268,7 @@ public final class LocalGotoController implements AutoCloseable {
         List<FlightControlAdmission.Step> best = List.of();
         double bestScore = Double.NEGATIVE_INFINITY;
         for (float turn : new float[]{0, -30, 30, -90, 90, 180}) {
-            for (float pitch : new float[]{-60, -30, 0, 20, 40, 60, 85}) {
+            for (float pitch : new float[]{-60, -30, -15, 0, 10, 20, 40, 60, 85}) {
                 var control = new ElytraFlightController.Decision(forward + turn, pitch, false,
                         ElytraFlightController.Phase.LANDING);
                 var candidate = replay(world, movement, state, control, false, 40, goal, true);
